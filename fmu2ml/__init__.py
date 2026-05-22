@@ -7,7 +7,6 @@ different HPC systems (Summit, Marconi100, Frontier, Fugaku, Lassen).
 Features:
 - System-agnostic configuration with RAPS integration
 - Data generation (power scenarios, temperature modeling)
-- Neural operator models (FNO, Hybrid-FNO, DeepONet)
 - Physics-informed training losses
 - FMU simulation integration
 - Model evaluation and comparison
@@ -15,6 +14,9 @@ Features:
 
 
 __author__ = "HPCI Lab"
+
+import importlib as _importlib
+import warnings as _warnings
 
 # Configuration
 from fmu2ml.config import SystemConfig, ModelConfig, TrainingConfig, get_system_config
@@ -37,6 +39,8 @@ from fmu2ml.evaluation import calculate_metrics, MetricsCalculator, PhysicsValid
 
 # Utils
 from fmu2ml.utils import save_results, load_results, setup_logger
+
+from fmu2ml import surrogate
 
 __all__ = [
     # Config
@@ -76,4 +80,7 @@ __all__ = [
     'save_results',
     'load_results',
     'setup_logger',
+
+    # Surrogate models 
+    'surrogate',
 ]
