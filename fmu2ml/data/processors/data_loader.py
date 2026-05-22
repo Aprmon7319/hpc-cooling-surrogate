@@ -12,7 +12,6 @@ try:
 except ImportError:
     PYARROW_AVAILABLE = False
 
-from fmu2ml.config import ModelConfig, TrainingConfig
 from fmu2ml.data.processors.normalization import NormalizationHandler
 from raps.config import ConfigManager
 
@@ -202,8 +201,8 @@ class SingleChunkSplitDataset(DatacenterCoolingDataset):
 
 
 def create_data_loaders(
-    model_config: ModelConfig,
-    train_config: TrainingConfig
+    model_config,
+    train_config,
 ) -> Tuple[DataLoader, DataLoader, DataLoader]:
     """
     Create train, validation and test data loaders

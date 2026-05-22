@@ -16,7 +16,6 @@ import os
 from tqdm import tqdm
 
 # Import your modules
-from fmu2ml.config import ModelConfig
 from fmu2ml.data.processors import DatacenterCoolingDataset, create_data_loaders
 
 # Add these imports for parallel processing
