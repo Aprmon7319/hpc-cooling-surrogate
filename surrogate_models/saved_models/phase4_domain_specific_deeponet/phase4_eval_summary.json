@@ -1,0 +1,13 @@
+{
+  "total_outputs": 2827,
+  "total_train_time_sec": 82.69724631309509,
+  "total_inference_time_sec": 1.1893932819366455,
+  "mean_r2": 0.9635098449567978,
+  "beats_persistence_rate": 0.663954722320481,
+  "per_domain_epochs": {
+    "temperature": 21,
+    "flow": 21,
+    "pressure": 21,
+    "power": 21
+  }
+}
