@@ -20,7 +20,8 @@ from .loss_functions import PhysicsLoss, CombinedLoss
 import torch.serialization
 
 # Add ModelConfig to safe globals
-torch.serialization.add_safe_globals([ModelConfig])
+if hasattr(torch.serialization, 'add_safe_globals'):
+    torch.serialization.add_safe_globals([ModelConfig])
 
 # Set up logging
 logger = logging.getLogger(__name__)

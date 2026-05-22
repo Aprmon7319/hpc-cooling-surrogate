@@ -24,13 +24,13 @@ from torch.cuda.amp import GradScaler, autocast
 from torch.optim.lr_scheduler import CosineAnnealingWarmRestarts
 from torch.utils.data import DataLoader
 
-
 try:
-    from tqdm.auto import tqdm
+    from tqdm import tqdm
+
     HAS_TQDM = True
 except ImportError:
     HAS_TQDM = False
-    
+
 try:
     import wandb
 
@@ -52,9 +52,9 @@ __all__ = [
 ]
 
 
-# =============================================================================
+# ───────────────────────────────────────────────────────────────────────
 # Training History
-# =============================================================================
+# ───────────────────────────────────────────────────────────────────────
 
 
 @dataclass
@@ -109,9 +109,9 @@ class TrainingHistory:
         }
 
 
-# =============================================================================
+# ───────────────────────────────────────────────────────────────────────
 # Surrogate Trainer
-# =============================================================================
+# ───────────────────────────────────────────────────────────────────────
 
 
 class SurrogateTrainer:

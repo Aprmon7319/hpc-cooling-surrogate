@@ -103,6 +103,7 @@ __all__ = [
     'OutputType',
     'SystemName',
     'DomainType',
+    
     # Config classes
     'SurrogateConfig',
     'LSTMConfig',
@@ -111,6 +112,7 @@ __all__ = [
     'DomainDeepONetConfig',
     'FederatedConfig',
     'PhysicsInformedConfig',
+    
     # Phase aliases
     'Phase1Config',
     'Phase2Config',
@@ -118,10 +120,12 @@ __all__ = [
     'Phase4Config',
     'Phase5Config',
     'Phase6Config',
+    
     # Factory functions
     'create_domain_configs',
     'list_architectures',
     'get_architecture',
+    
     # Config constants
     'SYSTEM_DEFAULTS',
     'DEFAULT_INPUT_PATTERNS',
@@ -130,10 +134,12 @@ __all__ = [
     'DOMAIN_OUTPUTS',
     'FEDERATED_HEAD_OUTPUTS',
     'HEAD_TYPES',
+    
     # Phase 1: LSTM
     'BaselineLSTM',
     'TemporalAttention',
     'lstm',
+    
     # Phase 2: DeepONet
     'FourierFeatures',
     'BranchNetwork',
@@ -142,18 +148,21 @@ __all__ = [
     'AlgebraicPathway',
     'BasicDeepONet',
     'deeponet',
+    
     # Phase 3: Hybrid DeepONet
     'CDUEmbeddingLayer',
     'AlgebraicPathwayWithCDU',
     'TemporalDeepONetWithFixes',
     'HybridDeepONet',
     'hybrid_deeponet',
+    
     # Phase 4: Domain DeepONet
     'DomainBranchNetwork',
     'DomainTrunkNetwork',
     'DomainDeepONet',
     'domain_deeponet',
     'create_domain_models',
+    
     # Phase 5: Federated
     'FederatedBranchNetwork',
     'TBranchNetwork',
@@ -162,12 +171,14 @@ __all__ = [
     'SkipDecoderHead',
     'FederatedDeepMMNet',
     'federated',
+    
     # Phase 6: Physics-Informed
     'PhysicsConfig',
     'PredictionToPhysics',
     'PhysicsLossCalculator',
     'PhysicsInformedFederatedDeepMMNet',
     'federated_pi',
+    
     # Custom architecture building
     'build',
     'CustomArchitectureBuilder',
