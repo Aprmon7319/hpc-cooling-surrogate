@@ -34,6 +34,12 @@ from .dataset import (
     create_dataloaders_domain,
     create_dataloaders_federated,
     create_surrogate_dataloaders,
+    measure_dominant_cycle,
+    suggest_chunk_size,
+    chunk_shuffled_ranges,
+    build_split_arrays,
+    concat_train_arrays,
+    print_split_report,
 )
 
 
@@ -64,4 +70,11 @@ __all__ = [
     'create_dataloaders_domain',
     'create_dataloaders_federated',
     'create_surrogate_dataloaders',
+    # Split strategy
+    'measure_dominant_cycle',
+    'suggest_chunk_size',
+    'chunk_shuffled_ranges',
+    'build_split_arrays',
+    'concat_train_arrays',
+    'print_split_report',
 ]

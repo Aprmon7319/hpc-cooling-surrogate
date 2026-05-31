@@ -12,7 +12,7 @@ Provides:
 from typing import Dict, List, Tuple, Optional, Any, Union
 import numpy as np
 import torch
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset, DataLoader, ConcatDataset
 import pandas as pd
 
 from .normalizer import (
@@ -468,6 +468,347 @@ class FederatedDataset(Dataset):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Split strategy: chunk-shuffled vs contiguous
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# The contiguous 70/15/15 temporal split places train and val in different
+# operational regimes (load, ambient T_ext, workload), which caps val loss
+# regardless of architecture. The chunk-shuffled split divides the timeline into
+# contiguous chunks, shuffles whole chunks across train/val/test, and confines
+# every sliding window to a single chunk so there is no leakage across the
+# train/val boundary. Chunk size is not hard-coded: it is solved from explicit
+# constraints and a measured operational cycle (see ``suggest_chunk_size``).
+
+
+def _autocorr(x: np.ndarray) -> Optional[np.ndarray]:
+    """Normalized autocorrelation of a 1-D signal via FFT. None if degenerate."""
+    x = np.asarray(x, dtype=np.float64)
+    n = x.shape[0]
+    if n < 4:
+        return None
+    x = x - x.mean()
+    if not np.any(np.abs(x) > 1e-12):
+        return None
+    f = np.fft.rfft(x, n=2 * n)
+    acf = np.fft.irfft(f * np.conj(f), n=2 * n)[:n]
+    if acf[0] <= 0:
+        return None
+    return acf / acf[0]
+
+
+def _dominant_period(x: np.ndarray, min_lag: int, max_lag: int,
+                     peak_threshold: float = 0.1) -> Optional[int]:
+    """Lag (raw steps) of the first prominent autocorrelation peak, else None."""
+    acf = _autocorr(x)
+    if acf is None:
+        return None
+    hi = min(max_lag, acf.shape[0] - 1)
+    lo = max(min_lag, 1)
+    if hi <= lo:
+        return None
+    seg = acf[lo:hi]
+    # locate local maxima within the search band
+    is_peak = (seg[1:-1] > seg[:-2]) & (seg[1:-1] > seg[2:])
+    peak_lags = np.nonzero(is_peak)[0] + 1  # offset into seg
+    if peak_lags.size == 0:
+        return None
+    # first peak that clears the prominence threshold; fall back to tallest
+    cleared = peak_lags[seg[peak_lags] >= peak_threshold]
+    chosen = cleared[0] if cleared.size else peak_lags[int(np.argmax(seg[peak_lags]))]
+    return int(lo + chosen)
+
+
+def measure_dominant_cycle(
+    data: np.ndarray,
+    col_names: List[str],
+    prefer_substrings: Tuple[str, ...] = ('t_ext', 'q_flow', 'qflow'),
+    min_lag: int = 2,
+    max_lag: Optional[int] = None,
+) -> Optional[int]:
+    """
+    Estimate the slowest dominant operational cycle (in raw steps).
+
+    Prefers columns matching ``prefer_substrings`` (T_ext / Q_flow drive the
+    diurnal/load cycle); falls back to all columns if none match. Returns the
+    longest dominant period across the selected signals, or None if no cyclic
+    structure is detectable.
+    """
+    data = np.asarray(data)
+    if data.ndim != 2 or data.shape[0] < 8:
+        return None
+    n = data.shape[0]
+    max_lag = max_lag if max_lag is not None else n // 2
+
+    lname = [c.lower() for c in col_names]
+    sel = [i for i, c in enumerate(lname)
+           if any(s in c for s in prefer_substrings)]
+    if not sel:
+        sel = list(range(data.shape[1]))
+
+    periods = [p for p in (_dominant_period(data[:, i], min_lag, max_lag) for i in sel)
+               if p is not None]
+    return max(periods) if periods else None
+
+
+def suggest_chunk_size(
+    n_total: int,
+    history_steps: int,
+    prediction_steps: int,
+    subsample_factor: int,
+    train_ratio: float,
+    val_ratio: float,
+    min_windows_per_chunk: int = 15,
+    min_chunks_per_split: int = 3,
+    coverage_factor: float = 1.0,
+    cycle_period: Optional[int] = None,
+    explicit_chunk_size: Optional[int] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    """
+    Solve for a chunk size from explicit constraints (no hard-coded sizes).
+
+    Constraint A (statistical floor): a chunk must yield at least
+    ``min_windows_per_chunk`` windows after subsampling, which also guarantees
+    the chunk is wider than one window span (no boundary crossing)::
+
+        LOWER = subsample_factor * (history + prediction + min_windows_per_chunk)
+
+    Constraint B (regime-diversity floor): val and test must each receive at
+    least ``min_chunks_per_split`` chunks, which derives the required chunk
+    count from the actual split ratios::
+
+        required_chunks = ceil(min_chunks_per_split / min(val_ratio, test_ratio))
+        UPPER = n_total // required_chunks
+
+    Selector: within ``[LOWER, UPPER]`` aim for ``coverage_factor`` times the
+    measured operational cycle; if no cycle is measured, prefer maximal coverage
+    (UPPER). An ``explicit_chunk_size`` bypasses the selector but is still
+    validated against both floors.
+
+    Raises ``ValueError`` when the dataset is too small to satisfy both floors.
+    """
+    span = (history_steps + prediction_steps) * subsample_factor
+    lower = subsample_factor * (history_steps + prediction_steps + min_windows_per_chunk)
+    test_ratio = 1.0 - train_ratio - val_ratio
+    required_chunks = int(np.ceil(min_chunks_per_split / min(val_ratio, test_ratio)))
+    upper = n_total // required_chunks
+
+    report: Dict[str, Any] = {
+        'window_span_raw': span,
+        'lower_bound': lower,
+        'upper_bound': upper,
+        'required_chunks': required_chunks,
+        'cycle_period': cycle_period,
+        'coverage_factor': coverage_factor,
+        'warnings': [],
+    }
+
+    if upper < lower:
+        raise ValueError(
+            f"Dataset too small for chunk-shuffled splits: n_total={n_total:,} "
+            f"supports chunks <= {upper:,} (to give each of val/test "
+            f">= {min_chunks_per_split} chunks), but the statistical floor needs "
+            f">= {lower:,} (>= {min_windows_per_chunk} windows/chunk). "
+            f"Reduce subsample_factor, lower min_windows_per_chunk/min_chunks_per_split, "
+            f"or use k-fold cross-validation instead."
+        )
+
+    if explicit_chunk_size is not None:
+        chunk_size = int(explicit_chunk_size)
+        if chunk_size < lower:
+            raise ValueError(
+                f"explicit chunk_size={chunk_size:,} is below the statistical floor "
+                f"{lower:,} ({min_windows_per_chunk} windows/chunk). Increase it."
+            )
+        if chunk_size > upper:
+            report['warnings'].append(
+                f"explicit chunk_size={chunk_size:,} exceeds {upper:,}; val/test may "
+                f"receive fewer than {min_chunks_per_split} chunks."
+            )
+        report['chunk_size'] = chunk_size
+        report['selector'] = 'explicit'
+        return chunk_size, report
+
+    if cycle_period is not None:
+        target = int(np.ceil(coverage_factor * cycle_period))
+        report['selector'] = 'cycle'
+        if target > upper:
+            report['warnings'].append(
+                f"one operational cycle (~{cycle_period:,} steps x {coverage_factor}) "
+                f"exceeds the largest feasible chunk {upper:,}; coverage is capped. "
+                f"Consider k-fold for this dataset size."
+            )
+    else:
+        target = upper  # no measurable cycle -> maximize coverage within feasibility
+        report['selector'] = 'max_coverage'
+
+    chunk_size = int(np.clip(target, lower, upper))
+    report['chunk_size'] = chunk_size
+    return chunk_size, report
+
+
+def chunk_shuffled_ranges(
+    n_total: int,
+    chunk_size: int,
+    train_ratio: float,
+    val_ratio: float,
+    seed: int,
+    min_chunk_len: int,
+) -> Dict[str, List[Tuple[int, int]]]:
+    """
+    Partition ``[0, n_total)`` into contiguous chunks, shuffle whole chunks, and
+    assign ``train_ratio``/``val_ratio``/rest of the *chunks* to train/val/test.
+
+    The trailing remainder is absorbed into the last chunk. Chunks shorter than
+    ``min_chunk_len`` (cannot form a window) are dropped. Returns sorted index
+    ranges per split so each chunk stays contiguous in time.
+    """
+    n_chunks = max(1, n_total // chunk_size)
+    bounds = [(i * chunk_size, (i + 1) * chunk_size) for i in range(n_chunks)]
+    bounds[-1] = (bounds[-1][0], n_total)  # absorb remainder into last chunk
+    bounds = [(s, e) for (s, e) in bounds if (e - s) >= min_chunk_len]
+    if not bounds:
+        raise ValueError(
+            f"No chunk of length >= {min_chunk_len:,} could be formed from "
+            f"n_total={n_total:,} at chunk_size={chunk_size:,}."
+        )
+
+    rng = np.random.default_rng(seed)
+    order = rng.permutation(len(bounds))
+    n_train = int(round(len(bounds) * train_ratio))
+    n_val = int(round(len(bounds) * val_ratio))
+    # guarantee non-empty val/test when chunks allow it
+    n_train = min(n_train, len(bounds) - 2) if len(bounds) >= 3 else n_train
+    n_val = max(n_val, 1) if len(bounds) - n_train >= 2 else n_val
+
+    idx = {
+        'train': order[:n_train],
+        'val': order[n_train:n_train + n_val],
+        'test': order[n_train + n_val:],
+    }
+    return {split: [bounds[i] for i in sorted(ids)] for split, ids in idx.items()}
+
+
+def build_split_arrays(
+    input_data: np.ndarray,
+    output_data: np.ndarray,
+    config: Any,
+    column_info: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, List[Tuple[np.ndarray, np.ndarray]]],
+           Dict[str, List[Tuple[int, int]]],
+           Dict[str, Any]]:
+    """
+    Build per-split lists of ``(input_chunk, output_chunk)`` arrays.
+
+    Returns ``(split_arrays, ranges, report)``. For ``contiguous`` each split is
+    a single chunk (legacy behavior, byte-for-byte equivalent). For
+    ``chunk_shuffled`` each split is a list of shuffled chunks, with chunk size
+    solved by :func:`suggest_chunk_size` and an operational cycle measured from
+    the input columns.
+    """
+    n_total = len(input_data)
+    strategy = getattr(config, 'split_strategy', 'contiguous')
+
+    if strategy == 'contiguous':
+        train_end = int(n_total * config.train_ratio)
+        val_end = int(n_total * (config.train_ratio + config.val_ratio))
+        ranges = {
+            'train': [(0, train_end)],
+            'val': [(train_end, val_end)],
+            'test': [(val_end, n_total)],
+        }
+        report = {'strategy': 'contiguous'}
+    elif strategy == 'chunk_shuffled':
+        cycle = None
+        if column_info is not None and 'input_cols' in column_info:
+            cycle = measure_dominant_cycle(input_data, column_info['input_cols'])
+        explicit = None if config.chunk_size == 'auto' else int(config.chunk_size)
+        chunk_size, report = suggest_chunk_size(
+            n_total,
+            config.history_steps, config.prediction_steps, config.subsample_factor,
+            config.train_ratio, config.val_ratio,
+            min_windows_per_chunk=config.min_windows_per_chunk,
+            min_chunks_per_split=config.min_chunks_per_split,
+            coverage_factor=config.coverage_factor,
+            cycle_period=cycle,
+            explicit_chunk_size=explicit,
+        )
+        report['strategy'] = 'chunk_shuffled'
+        span = (config.history_steps + config.prediction_steps) * config.subsample_factor
+        ranges = chunk_shuffled_ranges(
+            n_total, chunk_size, config.train_ratio, config.val_ratio,
+            seed=config.split_seed,
+            min_chunk_len=span + config.subsample_factor,  # >= 1 window
+        )
+    else:
+        raise ValueError(f"Unknown split_strategy: {strategy!r}")
+
+    split_arrays = {
+        split: [(input_data[s:e], output_data[s:e]) for (s, e) in rgs]
+        for split, rgs in ranges.items()
+    }
+    return split_arrays, ranges, report
+
+
+def concat_train_arrays(
+    split_arrays: Dict[str, List[Tuple[np.ndarray, np.ndarray]]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Concatenate train chunks into single arrays for fitting normalizers."""
+    chunks = split_arrays['train']
+    train_input = np.concatenate([c[0] for c in chunks], axis=0)
+    train_output = np.concatenate([c[1] for c in chunks], axis=0)
+    return train_input, train_output
+
+
+def _predicted_windows(start: int, end: int, config: Any) -> int:
+    """Windows a contiguous range yields after subsampling (matches Dataset)."""
+    n = (end - start) // config.subsample_factor
+    return max(0, n - (config.history_steps + config.prediction_steps))
+
+
+def print_split_report(
+    ranges: Dict[str, List[Tuple[int, int]]],
+    config: Any,
+    report: Dict[str, Any],
+) -> None:
+    """Print chunk/window counts per split and enforce the per-chunk floor."""
+    strategy = report.get('strategy', 'contiguous')
+    print(f"\nData split ({strategy}):")
+    if strategy == 'chunk_shuffled':
+        print(f"  chunk_size={report['chunk_size']:,} raw steps "
+              f"(feasible [{report['lower_bound']:,}, {report['upper_bound']:,}], "
+              f"selector={report['selector']}, cycle={report['cycle_period']})")
+    for split in ('train', 'val', 'test'):
+        rgs = ranges[split]
+        wins = [_predicted_windows(s, e, config) for (s, e) in rgs]
+        total = sum(wins)
+        if rgs:
+            print(f"  {split:5s}: {len(rgs):3d} chunk(s), {total:,} windows "
+                  f"(min/median per chunk: {min(wins)}/{int(np.median(wins))})")
+        else:
+            print(f"  {split:5s}:   0 chunk(s)")
+    for w in report.get('warnings', []):
+        print(f"  [warn] {w}")
+
+    if strategy == 'chunk_shuffled':
+        all_wins = [_predicted_windows(s, e, config)
+                    for split in ('train', 'val', 'test') for (s, e) in ranges[split]]
+        worst = min(all_wins) if all_wins else 0
+        assert worst >= config.min_windows_per_chunk, (
+            f"A chunk yields only {worst} windows (< min_windows_per_chunk="
+            f"{config.min_windows_per_chunk}); increase chunk_size or lower "
+            f"subsample_factor."
+        )
+
+
+def _concat_datasets(datasets: List[Dataset]) -> Dataset:
+    """Wrap per-chunk datasets, dropping empties. Single dataset passes through."""
+    non_empty = [d for d in datasets if len(d) > 0]
+    if not non_empty:
+        raise ValueError("Split produced no usable windows.")
+    return non_empty[0] if len(non_empty) == 1 else ConcatDataset(non_empty)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Dataloader factory functions
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -484,52 +825,44 @@ def create_dataloaders_lstm(
     
     input_data = df[input_cols].values.astype(np.float32)
     output_data = df[output_cols].values.astype(np.float32)
-    
-    n_total = len(input_data)
-    train_end = int(n_total * config.train_ratio)
-    val_end = int(n_total * (config.train_ratio + config.val_ratio))
-    
-    print(f"\nData split (contiguous temporal):")
-    print(f"  Train: 0 → {train_end:,} ({train_end/n_total:.0%})")
-    print(f"  Val:   {train_end:,} → {val_end:,} ({(val_end-train_end)/n_total:.0%})")
-    print(f"  Test:  {val_end:,} → {n_total:,} ({(n_total-val_end)/n_total:.0%})")
-    
+
+    split_arrays, ranges, report = build_split_arrays(
+        input_data, output_data, config, column_info
+    )
+    print_split_report(ranges, config, report)
+
+    # Fit normalizer on concatenated train chunks only
+    train_input, train_output = concat_train_arrays(split_arrays)
     normalizer = SurrogateNormalizer(use_whitening=False, delta_scale_factor=10.0)
     normalizer.fit(
-        input_data[:train_end], output_data[:train_end],
+        train_input, train_output,
         input_cols, output_cols,
         temporal_cols=output_cols,
         subsample_factor=config.subsample_factor,
     )
-    
-    splits = [
-        ('Train', 0, train_end),
-        ('Val', train_end, val_end),
-        ('Test', val_end, n_total),
-    ]
-    
-    datasets = []
-    for name, start, end in splits:
-        ds = LSTMDataset(
-            input_data[start:end], output_data[start:end],
-            config, normalizer, column_info,
-        )
-        print(f"  {name} dataset: {len(ds)} samples")
-        datasets.append(ds)
-    
+
+    # One dataset per chunk; windows stay within a chunk via ConcatDataset
+    loaders = {}
+    for split in ('train', 'val', 'test'):
+        per_chunk = [
+            LSTMDataset(inp, out, config, normalizer, column_info)
+            for (inp, out) in split_arrays[split]
+        ]
+        loaders[split] = _concat_datasets(per_chunk)
+
     train_loader = DataLoader(
-        datasets[0], batch_size=config.batch_size,
+        loaders['train'], batch_size=config.batch_size,
         shuffle=True, num_workers=num_workers, pin_memory=pin_memory, drop_last=True,
     )
     val_loader = DataLoader(
-        datasets[1], batch_size=config.batch_size,
+        loaders['val'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory,
     )
     test_loader = DataLoader(
-        datasets[2], batch_size=config.batch_size,
+        loaders['test'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory,
     )
-    
+
     print(f"\nDataLoader sizes:")
     print(f"  Train batches: {len(train_loader)}")
     print(f"  Val batches:   {len(val_loader)}")
@@ -552,31 +885,24 @@ def create_dataloaders_hybrid(
     
     input_data = df[input_cols].values.astype(np.float32)
     output_data = df[output_cols].values.astype(np.float32)
-    
-    n_total = len(input_data)
-    train_end = int(n_total * config.train_ratio)
-    val_end = int(n_total * (config.train_ratio + config.val_ratio))
-    
-    train_input, train_output = input_data[:train_end], output_data[:train_end]
-    val_input, val_output = input_data[train_end:val_end], output_data[train_end:val_end]
-    test_input, test_output = input_data[val_end:], output_data[val_end:]
-    
-    print(f"\nData split (contiguous temporal):")
-    print(f"  Train: 0 → {train_end:,} ({train_end/n_total:.0%})")
-    print(f"  Val:   {train_end:,} → {val_end:,} ({(val_end-train_end)/n_total:.0%})")
-    print(f"  Test:  {val_end:,} → {n_total:,} ({(n_total-val_end)/n_total:.0%})")
-    
-    # Fit normalizers on training data
+
+    split_arrays, ranges, report = build_split_arrays(
+        input_data, output_data, config, column_info
+    )
+    print_split_report(ranges, config, report)
+
+    # Fit normalizers on concatenated train chunks only
     print("\nFitting normalizers...")
+    train_input, train_output = concat_train_arrays(split_arrays)
     input_normalizer = ZScoreNormalizer().fit(train_input, input_cols)
     output_normalizer = ZScoreNormalizer().fit(train_output, output_cols)
-    
+
     temporal_indices = [output_cols.index(c) for c in temporal_cols]
     temporal_output_data = train_output[:, temporal_indices]
     delta_normalizer = DeltaNormalizer().fit(
         temporal_output_data, temporal_cols, config.subsample_factor
     )
-    
+
     # Input whitening (if enabled)
     input_whitener = None
     use_whitening = getattr(config, 'use_input_whitening', False)
@@ -588,36 +914,36 @@ def create_dataloaders_hybrid(
         input_whitener = InputWhitener(whitening_components).fit(train_input_subsampled)
         column_info['whitened_n_inputs'] = input_whitener._n_components_out
 
-    # Create datasets
+    # One dataset per chunk; windows stay within a chunk via ConcatDataset
     print("\nCreating datasets...")
-    datasets = []
-    for name, inp, out, is_train in [
-        ('Train', train_input, train_output, True),
-        ('Val', val_input, val_output, False),
-        ('Test', test_input, test_output, False),
-    ]:
-        ds = HybridDataset(
-            inp, out, config,
-            input_normalizer, output_normalizer, delta_normalizer, input_whitener,
-            column_info, qflow_indices,
-            cdu_ids=config.cdu_ids,
-            is_train=is_train,
-        )
-        datasets.append(ds)
-    
+    loaders = {}
+    for split in ('train', 'val', 'test'):
+        is_train = split == 'train'
+        per_chunk = [
+            HybridDataset(
+                inp, out, config,
+                input_normalizer, output_normalizer, delta_normalizer, input_whitener,
+                column_info, qflow_indices,
+                cdu_ids=config.cdu_ids,
+                is_train=is_train,
+            )
+            for (inp, out) in split_arrays[split]
+        ]
+        loaders[split] = _concat_datasets(per_chunk)
+
     train_loader = DataLoader(
-        datasets[0], batch_size=config.batch_size,
+        loaders['train'], batch_size=config.batch_size,
         shuffle=True, num_workers=num_workers, pin_memory=pin_memory, drop_last=True,
     )
     val_loader = DataLoader(
-        datasets[1], batch_size=config.batch_size,
+        loaders['val'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory,
     )
     test_loader = DataLoader(
-        datasets[2], batch_size=config.batch_size,
+        loaders['test'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory,
     )
-    
+
     normalizers = {
         'input': input_normalizer,
         'output': output_normalizer,
@@ -645,56 +971,48 @@ def create_dataloaders_domain(
     """Create train/val/test dataloaders for Phase 4 Domain-specific DeepONet."""
     input_data = df[input_cols].values.astype(np.float32)
     output_data = df[output_cols].values.astype(np.float32)
-    
-    n_total = len(input_data)
-    train_end = int(n_total * config.train_ratio)
-    val_end = int(n_total * (config.train_ratio + config.val_ratio))
-    
-    train_input, train_output = input_data[:train_end], output_data[:train_end]
-    val_input, val_output = input_data[train_end:val_end], output_data[train_end:val_end]
-    test_input, test_output = input_data[val_end:], output_data[val_end:]
-    
-    print(f"\n  {config.domain} data splits: train={len(train_input):,}, "
-          f"val={len(val_input):,}, test={len(test_input):,}")
-    
-    # Fit normalizers on training data
+
+    split_arrays, ranges, report = build_split_arrays(
+        input_data, output_data, config, column_info
+    )
+    print_split_report(ranges, config, report)
+
+    # Fit normalizers on concatenated train chunks only
+    train_input, train_output = concat_train_arrays(split_arrays)
     input_normalizer = ZScoreNormalizer().fit(train_input, input_cols)
     output_normalizer = ZScoreNormalizer().fit(train_output, output_cols)
     domain_normalizer = DomainNormalizer(
         subsample_factor=config.subsample_factor
     ).fit(train_output, output_cols)
     domain_normalizer.delta.print_stats(output_cols)
-    
-    # Create datasets
-    train_dataset = DomainDataset(
-        train_input, train_output, config,
-        input_normalizer, output_normalizer, domain_normalizer,
-        input_cols, output_cols, column_info, is_train=True
-    )
-    val_dataset = DomainDataset(
-        val_input, val_output, config,
-        input_normalizer, output_normalizer, domain_normalizer,
-        input_cols, output_cols, column_info, is_train=False
-    )
-    test_dataset = DomainDataset(
-        test_input, test_output, config,
-        input_normalizer, output_normalizer, domain_normalizer,
-        input_cols, output_cols, column_info, is_train=False
-    )
-    
+
+    # One dataset per chunk; windows stay within a chunk via ConcatDataset
+    loaders = {}
+    for split in ('train', 'val', 'test'):
+        is_train = split == 'train'
+        per_chunk = [
+            DomainDataset(
+                inp, out, config,
+                input_normalizer, output_normalizer, domain_normalizer,
+                input_cols, output_cols, column_info, is_train=is_train,
+            )
+            for (inp, out) in split_arrays[split]
+        ]
+        loaders[split] = _concat_datasets(per_chunk)
+
     train_loader = DataLoader(
-        train_dataset, batch_size=config.batch_size,
+        loaders['train'], batch_size=config.batch_size,
         shuffle=True, num_workers=num_workers, pin_memory=pin_memory, drop_last=True
     )
     val_loader = DataLoader(
-        val_dataset, batch_size=config.batch_size,
+        loaders['val'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory
     )
     test_loader = DataLoader(
-        test_dataset, batch_size=config.batch_size,
+        loaders['test'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory
     )
-    
+
     normalizers = {
         'input': input_normalizer,
         'output': output_normalizer,
@@ -720,61 +1038,50 @@ def create_dataloaders_federated(
     
     input_data = df[input_cols].values.astype(np.float32)
     dynamic_data = df[dynamic_cols].values.astype(np.float32)
-    
-    n_total = len(input_data)
-    train_end = int(n_total * config.train_ratio)
-    val_end = int(n_total * (config.train_ratio + config.val_ratio))
-    
-    print(f"\nData split (contiguous):")
-    print(f"  Train: 0 → {train_end:,} ({train_end/n_total:.0%})")
-    print(f"  Val:   {train_end:,} → {val_end:,} ({(val_end-train_end)/n_total:.0%})")
-    print(f"  Test:  {val_end:,} → {n_total:,} ({(n_total-val_end)/n_total:.0%})")
-    
-    # Fit normalizers on training data
-    normalizer = FederatedNormalizer(subsample_factor=config.subsample_factor)
-    normalizer.fit(
-        input_data[:train_end], dynamic_data[:train_end],
-        input_cols, dynamic_cols
+
+    split_arrays, ranges, report = build_split_arrays(
+        input_data, dynamic_data, config, column_info
     )
-    
+    print_split_report(ranges, config, report)
+
+    # Fit normalizers on concatenated train chunks only
+    train_input, train_dynamic = concat_train_arrays(split_arrays)
+    normalizer = FederatedNormalizer(subsample_factor=config.subsample_factor)
+    normalizer.fit(train_input, train_dynamic, input_cols, dynamic_cols)
+
     # Determine if we need raw inputs (Phase 6)
     include_raw_inputs = isinstance(config, PhysicsInformedConfig)
-    
-    # Create datasets
-    splits = [
-        ('Train', 0, train_end),
-        ('Val', train_end, val_end),
-        ('Test', val_end, n_total),
-    ]
-    
-    datasets = []
-    for name, start, end in splits:
-        ds = FederatedDataset(
-            input_data[start:end], dynamic_data[start:end],
-            config, normalizer, column_info,
-            include_raw_inputs=include_raw_inputs,
-        )
-        print(f"  {name} dataset: {len(ds)} samples")
-        datasets.append(ds)
-    
+
+    # One dataset per chunk; windows stay within a chunk via ConcatDataset
+    loaders = {}
+    for split in ('train', 'val', 'test'):
+        per_chunk = [
+            FederatedDataset(
+                inp, dyn, config, normalizer, column_info,
+                include_raw_inputs=include_raw_inputs,
+            )
+            for (inp, dyn) in split_arrays[split]
+        ]
+        loaders[split] = _concat_datasets(per_chunk)
+
     train_loader = DataLoader(
-        datasets[0], batch_size=config.batch_size,
+        loaders['train'], batch_size=config.batch_size,
         shuffle=True, num_workers=num_workers, pin_memory=pin_memory, drop_last=True,
     )
     val_loader = DataLoader(
-        datasets[1], batch_size=config.batch_size,
+        loaders['val'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory,
     )
     test_loader = DataLoader(
-        datasets[2], batch_size=config.batch_size,
+        loaders['test'], batch_size=config.batch_size,
         shuffle=False, num_workers=num_workers, pin_memory=pin_memory,
     )
-    
+
     print(f"\nDataLoader sizes:")
     print(f"  Train: {len(train_loader)} batches")
     print(f"  Val:   {len(val_loader)} batches")
     print(f"  Test:  {len(test_loader)} batches")
-    
+
     return train_loader, val_loader, test_loader, normalizer
 
 
@@ -873,4 +1180,10 @@ __all__ = [
     'create_dataloaders_domain',
     'create_dataloaders_federated',
     'create_surrogate_dataloaders',
+    'measure_dominant_cycle',
+    'suggest_chunk_size',
+    'chunk_shuffled_ranges',
+    'build_split_arrays',
+    'concat_train_arrays',
+    'print_split_report',
 ]

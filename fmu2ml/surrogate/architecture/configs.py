@@ -188,7 +188,19 @@ class SurrogateConfig:
     train_ratio: float = 0.7
     val_ratio: float = 0.15
     # test_ratio is implicitly 1 - train_ratio - val_ratio
-    
+
+    # Split strategy: "contiguous" (legacy temporal prefix split) or
+    # "chunk_shuffled" (regime-balanced chunk-shuffled split). With
+    # chunk_shuffled, chunk_size="auto" derives the size from a constraint
+    # solver + measured operational cycle (see data.dataset.suggest_chunk_size);
+    # an explicit int overrides but is still validated against the same checks.
+    split_strategy: str = "chunk_shuffled"
+    chunk_size: Any = "auto"
+    min_windows_per_chunk: int = 15   # statistical floor per chunk
+    min_chunks_per_split: int = 3     # regime-diversity floor for val/test
+    coverage_factor: float = 1.0      # chunk should span >= this many full cycles
+    split_seed: int = 42
+
     # Training configuration
     batch_size: int = 64
     num_workers: int = 4
@@ -227,6 +239,14 @@ class SurrogateConfig:
         assert 0 < self.train_ratio < 1, "train_ratio must be in (0, 1)"
         assert 0 < self.val_ratio < 1, "val_ratio must be in (0, 1)"
         assert self.train_ratio + self.val_ratio < 1, "train_ratio + val_ratio must be < 1"
+        assert self.split_strategy in ("contiguous", "chunk_shuffled"), \
+            "split_strategy must be 'contiguous' or 'chunk_shuffled'"
+        assert self.min_windows_per_chunk >= 1, "min_windows_per_chunk must be >= 1"
+        assert self.min_chunks_per_split >= 1, "min_chunks_per_split must be >= 1"
+        assert self.coverage_factor > 0, "coverage_factor must be positive"
+        assert self.chunk_size == "auto" or (
+            isinstance(self.chunk_size, int) and self.chunk_size > 0
+        ), "chunk_size must be 'auto' or a positive int"
     
     def __getattr__(self, name: str) -> Any:
         """

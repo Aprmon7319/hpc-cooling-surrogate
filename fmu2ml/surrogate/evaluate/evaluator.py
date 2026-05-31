@@ -770,12 +770,20 @@ class MetricsComputer:
             correlation = 0.0
         
         # === Delta Prediction Metrics ===
+        # NOTE: R² above is computed on *absolute* values, where the slowly-varying
+        # level dominates the variance over a short horizon — so it stays ~0.99 even
+        # when the predicted delta is useless. Delta_R² below scores the quantity the
+        # model actually learns (the normalized delta) and is the honest accuracy.
         if pred_norm is not None and target_norm is not None:
             pred_d = pred_norm.flatten()
             targ_d = target_norm.flatten()
             delta_std_ratio = float(np.std(pred_d) / (np.std(targ_d) + self.EPS))
+            ss_res_d = np.sum((targ_d - pred_d) ** 2)
+            ss_tot_d = np.sum((targ_d - targ_d.mean()) ** 2)
+            delta_r2 = float(1 - ss_res_d / (ss_tot_d + self.EPS))
         else:
             delta_std_ratio = np.nan
+            delta_r2 = np.nan
         
         # Cumulative drift: error at last step vs first step
         if K > 1:
@@ -808,6 +816,7 @@ class MetricsComputer:
             'Variance_Ratio': variance_ratio,
             'Correlation': correlation,
             'Delta_Std_Ratio': delta_std_ratio,
+            'Delta_R²': delta_r2,
             'Cumulative_Drift': cumulative_drift,
             'Persistence_R²': r2_pers,
             'Beats_Persistence': r2 > r2_pers,
@@ -1081,13 +1090,19 @@ class SurrogateEvaluator:
         # Overall metrics
         # ------------------------------------------------------------------
         _print(f"\n--- All {n_total} Outputs ---")
-        _print(f"  Mean R²:             {metrics_df[r2_col].mean():.4f}")
-        _print(f"  Median R²:           {metrics_df[r2_col].median():.4f}")
-        _print(f"  Min R²:              {metrics_df[r2_col].min():.4f}")
-        _print(f"  Max R²:              {metrics_df[r2_col].max():.4f}")
-        _print(f"  Std R²:              {metrics_df[r2_col].std():.4f}")
+        _print(f"  [absolute-value R² below is persistence-inflated for short horizons;")
+        _print(f"   judge the model by Skill Score / Beats Persistence / Delta R².]")
+        _print(f"  Mean R² (abs):       {metrics_df[r2_col].mean():.4f}")
+        _print(f"  Median R² (abs):     {metrics_df[r2_col].median():.4f}")
+        _print(f"  Min R² (abs):        {metrics_df[r2_col].min():.4f}")
+        _print(f"  Max R² (abs):        {metrics_df[r2_col].max():.4f}")
+        _print(f"  Std R² (abs):        {metrics_df[r2_col].std():.4f}")
         if 'Variance_Ratio' in metrics_df.columns:
             _print(f"  Mean Variance Ratio: {metrics_df['Variance_Ratio'].mean():.4f}")
+        if 'Delta_R²' in metrics_df.columns and metrics_df['Delta_R²'].notna().any():
+            _print(f"  Mean Delta R²:       {metrics_df['Delta_R²'].mean():.4f}  "
+                   f"(honest: R² of the learned delta; >0 means it beats zero-change)")
+            _print(f"  Median Delta R²:     {metrics_df['Delta_R²'].median():.4f}")
         if 'Beats_Persistence' in metrics_df.columns:
             beats = metrics_df['Beats_Persistence'].sum()
             _print(
