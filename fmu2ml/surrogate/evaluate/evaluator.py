@@ -143,7 +143,19 @@ class PredictionCollector:
     
     def __init__(self, device: Optional[torch.device] = None):
         self.device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
+        # MC-dropout routing: when True, inference keeps dropout layers active
+        # (see fmu2ml.surrogate.evaluate.uncertainty). Default False ⇒ plain eval().
+        self.mc_dropout = False
+        self.mc_dropout_p: Optional[float] = None
+
+    def _set_inference_mode(self, model: torch.nn.Module) -> None:
+        """Put the model in eval mode, or MC-dropout mode if enabled."""
+        if self.mc_dropout:
+            from .uncertainty import enable_mc_dropout
+            enable_mc_dropout(model)
+        else:
+            model.eval()
+
     def collect_phase1(
         self,
         model: torch.nn.Module,
@@ -156,11 +168,12 @@ class PredictionCollector:
         
         Returns predictions and targets in absolute space.
         """
-        model.eval()
+        self._set_inference_mode(model)
         all_preds, all_targets, all_last_out, all_future = [], [], [], []
-        
+
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 x = batch['x'].to(self.device, non_blocking=True)
                 pred = model(x)  # (B, K, n_outputs)
                 
@@ -199,7 +212,7 @@ class PredictionCollector:
         
         Handles separate temporal and algebraic pathways.
         """
-        model.eval()
+        self._set_inference_mode(model)
         temporal_cols = column_info['temporal_cols']
         algebraic_cols = column_info['algebraic_cols']
         output_cols = column_info['output_cols']
@@ -210,12 +223,16 @@ class PredictionCollector:
         all_alpha = []
         
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 x_temporal = batch['x_temporal'].to(self.device, non_blocking=True)
                 x_algebraic = batch['x_algebraic'].to(self.device, non_blocking=True)
 
-                # Phase 3 (HybridDeepONet) requires four extra batch fields
-                if 'last_temporal_normalized' in batch:
+                # Phase 3 (HybridDeepONet) requires four extra batch fields.
+                # HybridDataset always emits last_temporal_normalized for both phases,
+                # so dispatch on the model class instead of the batch key.
+                is_hybrid = 'hybrid' in model.__class__.__name__.lower()
+                if is_hybrid and 'last_temporal_normalized' in batch:
                     output = model(
                         x_temporal,
                         x_algebraic,
@@ -342,12 +359,13 @@ class PredictionCollector:
         
         Single domain model evaluation.
         """
-        model.eval()
+        self._set_inference_mode(model)
         all_preds, all_targets, all_last_out, all_future = [], [], [], []
         all_alpha = []
         
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 x = batch['x'].to(self.device, non_blocking=True)
                 
                 output = model(x)
@@ -405,11 +423,12 @@ class PredictionCollector:
         
         Handles multi-head outputs with dynamic columns.
         """
-        model.eval()
+        self._set_inference_mode(model)
         all_preds, all_targets, all_last_dyn, all_future_dyn = [], [], [], []
         
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 u_hist = batch['u_hist'].to(self.device, non_blocking=True)
                 y_hist = batch['y_hist'].to(self.device, non_blocking=True)
                 
@@ -770,20 +789,12 @@ class MetricsComputer:
             correlation = 0.0
         
         # === Delta Prediction Metrics ===
-        # NOTE: R² above is computed on *absolute* values, where the slowly-varying
-        # level dominates the variance over a short horizon — so it stays ~0.99 even
-        # when the predicted delta is useless. Delta_R² below scores the quantity the
-        # model actually learns (the normalized delta) and is the honest accuracy.
         if pred_norm is not None and target_norm is not None:
             pred_d = pred_norm.flatten()
             targ_d = target_norm.flatten()
             delta_std_ratio = float(np.std(pred_d) / (np.std(targ_d) + self.EPS))
-            ss_res_d = np.sum((targ_d - pred_d) ** 2)
-            ss_tot_d = np.sum((targ_d - targ_d.mean()) ** 2)
-            delta_r2 = float(1 - ss_res_d / (ss_tot_d + self.EPS))
         else:
             delta_std_ratio = np.nan
-            delta_r2 = np.nan
         
         # Cumulative drift: error at last step vs first step
         if K > 1:
@@ -816,7 +827,6 @@ class MetricsComputer:
             'Variance_Ratio': variance_ratio,
             'Correlation': correlation,
             'Delta_Std_Ratio': delta_std_ratio,
-            'Delta_R²': delta_r2,
             'Cumulative_Drift': cumulative_drift,
             'Persistence_R²': r2_pers,
             'Beats_Persistence': r2 > r2_pers,
@@ -968,6 +978,40 @@ class SurrogateEvaluator:
             model_name=model_name,
         )
     
+    def evaluate_mc_dropout(
+        self,
+        model: torch.nn.Module,
+        test_loader: DataLoader,
+        normalizer: Any,
+        column_info: Dict,
+        config: Any,
+        phase: Optional[str] = None,
+        n_passes: int = 50,
+        dropout_p: Optional[float] = None,
+        nominal_coverage: float = 0.95,
+        recalibrate: bool = True,
+        calibration_loader: Optional[DataLoader] = None,
+        base_seed: Optional[int] = 0,
+    ) -> "EvalResults":
+        """
+        Monte-Carlo dropout evaluation: run ``n_passes`` stochastic forward passes
+        and return predictive mean + per-output uncertainty with calibration
+        metrics. See :func:`fmu2ml.surrogate.evaluate.uncertainty.evaluate_mc_dropout`.
+
+        Returns a ``UQResults`` (a subclass of ``EvalResults``) whose
+        ``metrics_df`` carries the usual metrics computed on the MC mean plus
+        uncertainty columns (``Mean_Sigma``, ``PICP_95``, ``MPIW_95``, ``NLL`` …),
+        and whose ``predictions_dict`` includes ``pred_std``.
+        """
+        from .uncertainty import evaluate_mc_dropout as _mc
+        return _mc(
+            model, test_loader, normalizer, column_info, config,
+            phase=phase, n_passes=n_passes, dropout_p=dropout_p,
+            nominal_coverage=nominal_coverage, recalibrate=recalibrate,
+            calibration_loader=calibration_loader, base_seed=base_seed,
+            evaluator=self,
+        )
+
     def evaluate_multi_domain(
         self,
         domain_models: Dict[str, torch.nn.Module],
@@ -1090,19 +1134,13 @@ class SurrogateEvaluator:
         # Overall metrics
         # ------------------------------------------------------------------
         _print(f"\n--- All {n_total} Outputs ---")
-        _print(f"  [absolute-value R² below is persistence-inflated for short horizons;")
-        _print(f"   judge the model by Skill Score / Beats Persistence / Delta R².]")
-        _print(f"  Mean R² (abs):       {metrics_df[r2_col].mean():.4f}")
-        _print(f"  Median R² (abs):     {metrics_df[r2_col].median():.4f}")
-        _print(f"  Min R² (abs):        {metrics_df[r2_col].min():.4f}")
-        _print(f"  Max R² (abs):        {metrics_df[r2_col].max():.4f}")
-        _print(f"  Std R² (abs):        {metrics_df[r2_col].std():.4f}")
+        _print(f"  Mean R²:             {metrics_df[r2_col].mean():.4f}")
+        _print(f"  Median R²:           {metrics_df[r2_col].median():.4f}")
+        _print(f"  Min R²:              {metrics_df[r2_col].min():.4f}")
+        _print(f"  Max R²:              {metrics_df[r2_col].max():.4f}")
+        _print(f"  Std R²:              {metrics_df[r2_col].std():.4f}")
         if 'Variance_Ratio' in metrics_df.columns:
             _print(f"  Mean Variance Ratio: {metrics_df['Variance_Ratio'].mean():.4f}")
-        if 'Delta_R²' in metrics_df.columns and metrics_df['Delta_R²'].notna().any():
-            _print(f"  Mean Delta R²:       {metrics_df['Delta_R²'].mean():.4f}  "
-                   f"(honest: R² of the learned delta; >0 means it beats zero-change)")
-            _print(f"  Median Delta R²:     {metrics_df['Delta_R²'].median():.4f}")
         if 'Beats_Persistence' in metrics_df.columns:
             beats = metrics_df['Beats_Persistence'].sum()
             _print(

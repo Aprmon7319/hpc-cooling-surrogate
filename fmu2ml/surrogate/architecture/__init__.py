@@ -88,6 +88,13 @@ from .federated_pi import (
     federated_pi,
 )
 
+# PI3NN: OOD-aware prediction intervals (wraps the federated mean model)
+from .pi3nn import (
+    PI3NNBoundHead,
+    FederatedPI3NN,
+    federated_pi3nn,
+)
+
 # Custom architecture building and registry
 from .builder import build, CustomArchitectureBuilder
 from .registry import SurrogateRegistry, list_architectures
@@ -178,7 +185,12 @@ __all__ = [
     'PhysicsLossCalculator',
     'PhysicsInformedFederatedDeepMMNet',
     'federated_pi',
-    
+
+    # PI3NN prediction intervals
+    'PI3NNBoundHead',
+    'FederatedPI3NN',
+    'federated_pi3nn',
+
     # Custom architecture building
     'build',
     'CustomArchitectureBuilder',

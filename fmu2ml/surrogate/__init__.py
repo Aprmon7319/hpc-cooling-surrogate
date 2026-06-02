@@ -60,6 +60,8 @@ from .architecture import (
     domain_deeponet,
     federated,
     federated_pi,
+    federated_pi3nn,
+    FederatedPI3NN,
     # Utilities
     list_architectures,
     get_architecture,
@@ -133,11 +135,21 @@ from .evaluate import (
     # Core classes
     SurrogateEvaluator,
     EvalResults,
+    UQResults,
     # Convenience functions
     evaluate,
     compute_metrics,
     collect_predictions,
     print_summary,
+    # Uncertainty quantification (MC dropout)
+    evaluate_mc_dropout,
+    enable_mc_dropout,
+    mc_dropout_mode,
+    print_uncertainty_summary,
+    # Uncertainty quantification (PI3NN)
+    train_pi3nn_bounds,
+    calibrate_pi3nn,
+    evaluate_pi3nn,
 )
 
 # ───────────────────────────────────────────────────────────────────────
@@ -182,6 +194,19 @@ from .visualize import (
     plot_speedup_summary,
     # Comparison
     plot_phase_comparison,
+    # Uncertainty quantification
+    plot_prediction_with_uncertainty,
+    plot_reliability_diagram,
+    plot_uncertainty_vs_error,
+    plot_uncertainty_by_group,
+    plot_timeseries_with_uncertainty,
+    plot_group_uncertainty_timeseries,
+    plot_cdu_uncertainty_timeseries,
+    plot_cdu_io_uncertainty,
+    plot_cdu_output_uncertainty,
+    plot_worst_calibrated,
+    plot_uncertainty_dashboard,
+    plot_uq_comparison,
 )
 
 
@@ -283,6 +308,8 @@ __all__ = [
     'domain_deeponet',
     'federated',
     'federated_pi',
+    'federated_pi3nn',
+    'FederatedPI3NN',
     'list_architectures',
     'get_architecture',
     'create_domain_configs',
@@ -332,10 +359,19 @@ __all__ = [
     # Evaluation
     'SurrogateEvaluator',
     'EvalResults',
+    'UQResults',
     'evaluate',
     'compute_metrics',
     'collect_predictions',
     'print_summary',
+    # Uncertainty quantification
+    'evaluate_mc_dropout',
+    'enable_mc_dropout',
+    'mc_dropout_mode',
+    'print_uncertainty_summary',
+    'train_pi3nn_bounds',
+    'calibrate_pi3nn',
+    'evaluate_pi3nn',
     
     # Benchmark
     'SpeedupBenchmarker',
@@ -361,4 +397,16 @@ __all__ = [
     'plot_latency_heatmap',
     'plot_speedup_summary',
     'plot_phase_comparison',
+    'plot_prediction_with_uncertainty',
+    'plot_reliability_diagram',
+    'plot_uncertainty_vs_error',
+    'plot_uncertainty_by_group',
+    'plot_timeseries_with_uncertainty',
+    'plot_group_uncertainty_timeseries',
+    'plot_cdu_uncertainty_timeseries',
+    'plot_cdu_io_uncertainty',
+    'plot_cdu_output_uncertainty',
+    'plot_worst_calibrated',
+    'plot_uncertainty_dashboard',
+    'plot_uq_comparison',
 ]
