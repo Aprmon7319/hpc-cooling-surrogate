@@ -12,11 +12,13 @@ with support for:
 """
 
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
+import copy
 import numpy as np
 import torch
 import torch.nn as nn
@@ -96,6 +98,28 @@ class TrainingHistory:
             self.best_val_loss = total_val
             self.best_epoch = self.epochs_completed
 
+    def absorb(self, other: "TrainingHistory") -> None:
+        """Append another history's epochs onto this one.
+
+        The multi-phase protocols (phase 5's two-phase, phase 6's three-phase
+        curriculum) each build a LOCAL TrainingHistory per sub-phase and stored
+        it only under `phase_histories`, never touching the top-level object.
+        The run therefore reported `epochs_completed = 0` and
+        `best_val_loss = inf`, and `training_curves.png` could not be produced
+        at all -- while training itself was fine, since each sub-phase runs its
+        own EarlyStopping and calls `load_best`. Replaying the sub-phase epochs
+        here makes the top-level history mean what phases 1-4's means: the
+        concatenated training run.
+        """
+        for i in range(other.epochs_completed):
+            tr = {k[len("train_"):]: v[i]
+                  for k, v in other.train_losses.items() if i < len(v)}
+            va = {k[len("val_"):]: v[i]
+                  for k, v in other.val_losses.items() if i < len(v)}
+            lr = (other.learning_rates[i]
+                  if i < len(other.learning_rates) else 0.0)
+            self.add_epoch(tr, va, lr)
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary for serialization."""
         return {
@@ -134,9 +158,13 @@ class SurrogateTrainer:
     # Phase detection mapping
     PHASE_MODEL_TYPES = {
         "BaselineLSTM": "lstm",
+        "MultiRateLSTM": "lstm",
         "BasicDeepONet": "deeponet",
+        "MultiRateDeepONet": "deeponet",
         "HybridDeepONet": "hybrid_deeponet",
+        "MultiRateHybridDeepONet": "hybrid_deeponet",
         "DomainDeepONet": "domain_deeponet",
+        "MultiRateDomainDeepONet": "domain_deeponet",
         "FederatedDeepMMNet": "federated",
         "PhysicsInformedFederatedDeepMMNet": "federated_pi",
     }
@@ -224,6 +252,11 @@ class SurrogateTrainer:
         self.optimizer = None
         self.scheduler = None
 
+        # Per-head persistence-baseline loss scales, measured once at the start
+        # of fit() when config.head_loss_normalize is set. Empty means "no
+        # normalisation", which is the default and reproduces old behaviour.
+        self._head_scales: Dict[str, float] = {}
+
         # Checkpoint directory
         if checkpoint_dir is not None:
             self.checkpoint_dir = Path(checkpoint_dir)
@@ -260,6 +293,70 @@ class SurrogateTrainer:
                 return getattr(self.config, key)
         return default
 
+    def _log_epoch(
+        self,
+        epoch: int,
+        max_epochs: int,
+        train_losses: Dict[str, float],
+        val_losses: Dict[str, float],
+        lr: float,
+        tr_s: float,
+        va_s: float,
+        train_loader: DataLoader,
+        start_time: float,
+    ) -> None:
+        """Print a two-line per-epoch report (rank 0 only).
+
+        tqdm's set_postfix only updates a live terminal line, so under `tee` or
+        an sbatch log there is no per-epoch record at all — the run looks silent
+        until early stopping fires. These are plain prints for that reason.
+        """
+        if self.local_rank != 0:
+            return
+
+        ep_s = tr_s + va_s
+        n_steps = len(train_loader)
+        bs = getattr(train_loader, "batch_size", None) or 0
+        # Global throughput: every rank ran n_steps of its own shard.
+        sps = (n_steps * bs * max(self.world_size, 1) / tr_s) if tr_s > 0 else 0.0
+        gpu = (torch.cuda.max_memory_allocated() / 2 ** 30
+               if torch.cuda.is_available() else 0.0)
+
+        tr_tot = train_losses.get("total", float("nan"))
+        va_tot = val_losses.get("total", float("nan"))
+        # val:train ratio — ~1 means the model is not separating train from val
+        # (underfitting; more capacity may help), >>1 means overfitting.
+        vt = (va_tot / tr_tot) if tr_tot else float("nan")
+        eta = ep_s * (max_epochs - (epoch + 1)) / 60.0
+
+        heads = " ".join(f"{k}={v:.4f}"
+                         for k, v in sorted(val_losses.items()) if k != "total")
+        print(f"ep {epoch + 1:3d}/{max_epochs}  train {tr_tot:.5f}  "
+              f"val {va_tot:.5f}  best@{self.history.best_epoch}  {heads}",
+              flush=True)
+        print(f"        time {ep_s:6.1f}s (tr {tr_s:5.1f} va {va_s:5.1f})  "
+              f"{sps:8,.0f} samp/s  {n_steps:4d} steps  lr {lr:.2e}  "
+              f"gpu {gpu:5.2f}GiB  v/t {vt:5.2f}  "
+              f"elapsed {(time.time() - start_time) / 60:5.1f}m  "
+              f"ETA {eta:5.0f}m", flush=True)
+
+    @property
+    def _core(self) -> nn.Module:
+        """The underlying model, seen through the DistributedDataParallel wrap.
+
+        DDP does not forward plain-attribute lookups to the module it wraps, so
+        ``self.model.multi_rate`` is False and ``self.model.branches`` raises
+        once distributed training is on — even though the wrapped model has
+        both. Read model attributes through this property.
+
+        For ATTRIBUTE ACCESS ONLY. Never call the forward pass through it: DDP
+        registers its gradient-sync hooks on ``__call__``, so invoking
+        ``self._core.forward_multirate(...)`` would compute correct-looking
+        losses while skipping the all-reduce entirely, and each rank would
+        silently train its own diverging copy of the model.
+        """
+        return getattr(self.model, "module", self.model)
+
     def _setup_distributed(self) -> None:
         """Setup distributed training if SLURM environment is detected."""
         if "SLURM_PROCID" in os.environ:
@@ -269,14 +366,162 @@ class SurrogateTrainer:
             if self.world_size > 1:
                 import torch.distributed as dist
 
-                dist.init_process_group(backend="nccl")
+                if not dist.is_initialized():
+                    dist.init_process_group(backend="nccl")
                 self.is_distributed = True
+
+                # find_unused_parameters costs an extra autograd-graph traversal
+                # every iteration, so enable it only where it is actually
+                # needed: the federated phases train head subsets via
+                # `active_heads` (round-robin), leaving parameters out of the
+                # graph. Phases 1-4 compute every head every batch, and turning
+                # it on there just buys the overhead plus a warning.
+                # Override with FMU2ML_DDP_FIND_UNUSED=1/0.
+                _needs_unused = self.phase in ("federated", "federated_pi")
+                _env = os.environ.get("FMU2ML_DDP_FIND_UNUSED")
+                if _env is not None:
+                    _needs_unused = _env not in ("0", "false", "False", "")
 
                 self.model = nn.parallel.DistributedDataParallel(
                     self.model,
                     device_ids=[self.local_rank],
+                    broadcast_buffers=False,
+                    find_unused_parameters=_needs_unused,
                 )
                 print(f"Distributed training: rank {self.local_rank}/{self.world_size}")
+
+    # ── per-head loss weighting ────────────────────────────────────────────────
+
+    def _raw_head_loss(
+        self, pred: torch.Tensor, target: torch.Tensor,
+    ) -> torch.Tensor:
+        """The unweighted per-head loss, matching whichever path is training.
+
+        Phases 1-4 go through `_forward_batch_multirate`, which calls
+        `huber_loss` directly; phases 5-6 go through the federated paths, which
+        call `self.criterion._loss`. Calibration has to use the SAME function
+        the training path uses, or the measured baseline is in the wrong units
+        and the normalisation silently rescales the objective.
+        """
+        if self.phase in ("federated", "federated_pi"):
+            return self.criterion._loss(pred, target)
+        delta = self._cfg("huber_delta", "HUBER_DELTA", default=0.5)
+        return nn.functional.huber_loss(
+            pred.float(), target.float(), delta=delta)
+
+    def _history_noise_std(self) -> float:
+        """Current std of the training-time `y_hist` perturbation (0 if off).
+
+        Ramped linearly over `history_noise_warmup_epochs` so the model first
+        learns the clean mapping and only then is asked to tolerate a degraded
+        history; starting at full noise slows early convergence for no gain.
+        """
+        std = float(self._cfg("history_noise_std", "HISTORY_NOISE_STD", default=0.0))
+        if std <= 0.0 or not self.model.training:
+            return 0.0
+        warm = int(self._cfg("history_noise_warmup_epochs",
+                             "HISTORY_NOISE_WARMUP_EPOCHS", default=0))
+        if warm > 0:
+            frac = min(1.0, (getattr(self, "current_epoch", 0) + 1) / warm)
+            std *= frac
+        return std
+
+    def _branch_inputs(
+        self, batch: Dict[str, torch.Tensor],
+    ) -> Dict[str, Tuple[torch.Tensor, torch.Tensor]]:
+        """Assemble `{branch: (u_hist, y_hist)}`, perturbing y_hist in training.
+
+        Only `y_hist` is perturbed: `u_hist` carries the exogenous inputs (job
+        schedule, weather), which stay known at deployment, so corrupting them
+        would model a different problem than the one being fixed.
+        """
+        dev = self.device
+        std = self._history_noise_std()
+        out: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
+        for b in self._core.branches:
+            u = batch[f"u_hist__{b}"].to(dev, non_blocking=True)
+            y = batch[f"y_hist__{b}"].to(dev, non_blocking=True)
+            if std > 0.0:
+                y = y + torch.randn_like(y) * std
+            out[b] = (u, y)
+        return out
+
+    def _head_weight(self, head: str) -> float:
+        """Effective loss weight for `head`: configured weight / baseline scale.
+
+        With `head_loss_normalize` off this is just the configured weight, so
+        the default path is bit-identical to the previous behaviour.
+        """
+        w = (getattr(self.config, "head_loss_weights", {}) or {}).get(head, 1.0)
+        return w / self._head_scales.get(head, 1.0)
+
+    @torch.no_grad()
+    def _calibrate_head_scales(self, loader: DataLoader) -> None:
+        """Measure each head's persistence-baseline loss, once, before training.
+
+        Targets are consecutive deltas, so the persistence forecast ("nothing
+        changes") is exactly a zero delta. The baseline is therefore
+        ``loss(0, target)`` — a property of the data alone, with no model in the
+        loop, which is why it can be measured up front and then frozen.
+
+        Under DDP every rank MUST end up with identical scales or the ranks
+        optimise subtly different objectives and the all-reduced gradient is
+        meaningless; the values are all-reduced to the mean to guarantee that.
+        """
+        if not getattr(self.config, "head_loss_normalize", False):
+            return
+
+        max_batches = int(self._cfg(
+            "head_loss_calib_batches", "HEAD_LOSS_CALIB_BATCHES", default=50))
+        sums: Dict[str, float] = {h: 0.0 for h in self.ALL_HEAD_NAMES}
+        counts: Dict[str, int] = {h: 0 for h in self.ALL_HEAD_NAMES}
+
+        for i, batch in enumerate(loader):
+            if i >= max_batches:
+                break
+            for h in self.ALL_HEAD_NAMES:
+                key = self.HEAD_TARGET_MAP[h]
+                if key not in batch:
+                    continue
+                target = batch[key].to(self.device, non_blocking=True).float()
+                base = self._raw_head_loss(torch.zeros_like(target), target)
+                sums[h] += float(base.item())
+                counts[h] += 1
+
+        scales: Dict[str, float] = {}
+        for h in self.ALL_HEAD_NAMES:
+            if counts[h] == 0:
+                continue
+            s = sums[h] / counts[h]
+            # A head whose baseline is ~0 is already perfectly predicted by
+            # persistence; dividing by it would blow the weight up to infinity
+            # and let numerical noise dominate the objective.
+            scales[h] = s if s > 1e-12 else 1.0
+
+        if self.is_distributed and scales:
+            import torch.distributed as dist
+            if dist.is_available() and dist.is_initialized():
+                keys = sorted(scales)
+                t = torch.tensor([scales[k] for k in keys],
+                                 device=self.device, dtype=torch.float64)
+                dist.all_reduce(t, op=dist.ReduceOp.SUM)
+                t /= dist.get_world_size()
+                scales = {k: float(v) for k, v in zip(keys, t.tolist())}
+
+        self._head_scales = scales
+
+        if self.local_rank == 0:
+            print(f"\n{'='*70}")
+            print("PER-HEAD LOSS NORMALISATION (persistence baseline)")
+            print(f"{'='*70}")
+            print(f"  {'head':6s} {'baseline':>12s} {'cfg_w':>8s} {'effective':>12s}")
+            cfg_w = getattr(self.config, "head_loss_weights", {}) or {}
+            for h in self.ALL_HEAD_NAMES:
+                if h not in scales:
+                    continue
+                print(f"  {h:6s} {scales[h]:12.6e} {cfg_w.get(h, 1.0):8.2f} "
+                      f"{self._head_weight(h):12.4e}")
+            print(flush=True)
 
     def fit(
         self,
@@ -304,6 +549,12 @@ class SurrogateTrainer:
         """
         # Setup distributed if available
         self._setup_distributed()
+
+        # Measure the per-head persistence baselines before any training, so
+        # every phase's objective is on one scale. No-op unless the config sets
+        # head_loss_normalize. Must follow _setup_distributed(): the scales are
+        # all-reduced so all ranks share one objective.
+        self._calibrate_head_scales(train_loader)
 
         # Get max epochs from config or argument
         if max_epochs is None:
@@ -364,16 +615,30 @@ class SurrogateTrainer:
             print(f"{'='*70}")
 
         epoch_iter = range(max_epochs)
-        if HAS_TQDM and self.local_rank == 0:
+        # Only draw the bar on a real terminal: redirected to a file it emits a
+        # carriage-return smear and its postfix metrics are lost entirely.
+        if HAS_TQDM and self.local_rank == 0 and sys.stdout.isatty():
             epoch_iter = tqdm(epoch_iter, desc="Training")
+
+        if self.local_rank == 0:
+            print(f"\ncolumns: ep | train/val total loss | best epoch | per-head val\n"
+                  f"         time line: wall (train/val) | throughput | steps | lr | "
+                  f"peak GPU | v/t ratio | elapsed | ETA", flush=True)
 
         for epoch in epoch_iter:
             self.current_epoch = epoch
             callback_list.on_epoch_begin(epoch, self)
 
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()   # per-epoch peak, not run
+
             # Train and validate
+            _t = time.time()
             train_losses = self._train_epoch(train_loader)
+            tr_s = time.time() - _t
+            _t = time.time()
             val_losses = self._validate_epoch(val_loader)
+            va_s = time.time() - _t
 
             self.scheduler.step()
 
@@ -382,7 +647,7 @@ class SurrogateTrainer:
             self.history.add_epoch(train_losses, val_losses, lr)
 
             # Update progress bar
-            if HAS_TQDM and self.local_rank == 0:
+            if HAS_TQDM and self.local_rank == 0 and hasattr(epoch_iter, "set_postfix"):
                 epoch_iter.set_postfix(
                     {
                         "train": f"{train_losses.get('total', 0):.4f}",
@@ -390,6 +655,9 @@ class SurrogateTrainer:
                         "lr": f"{lr:.2e}",
                     }
                 )
+
+            self._log_epoch(epoch, max_epochs, train_losses, val_losses, lr,
+                            tr_s, va_s, train_loader, start_time)
 
             # Log to W&B
             if self.use_wandb and self.local_rank == 0:
@@ -444,11 +712,25 @@ class SurrogateTrainer:
         # Phase 1: Round-Robin
         phase1_history = self._run_federated_phase1(train_loader, val_loader)
         self.history.phase_histories["phase1"] = phase1_history
+        self.history.absorb(phase1_history)
+        # after phase 1 (early stopping has already restored phase-1 best into the model):
+        best1_val = min(phase1_history.val_losses.get("val_total", [float("inf")]))
+        best1_state = copy.deepcopy(self.model.state_dict())
+
 
         # Phase 2: Joint Fine-Tuning
         phase2_history = self._run_federated_phase2(train_loader, val_loader)
         self.history.phase_histories["phase2"] = phase2_history
+        self.history.absorb(phase2_history)
 
+        # after phase 2:
+        best2_val = min(phase2_history.val_losses.get("val_total", [float("inf")]))
+        if best2_val > best1_val:
+            self.model.load_state_dict(best1_state)
+            if self.local_rank == 0:
+                print(f"Phase 2 ({best2_val:.6f}) worse than Phase 1 ({best1_val:.6f}) — "
+                    f"restored Phase 1 weights.")
+                
         self.history.training_time = time.time() - start_time
 
         if self.local_rank == 0:
@@ -537,8 +819,8 @@ class SurrogateTrainer:
         # Differential learning rates
         self.optimizer = torch.optim.AdamW(
             [
-                {"params": self.model.get_encoder_params(), "lr": lr},
-                {"params": self.model.get_all_head_params(), "lr": lr * head_lr_scale},
+                {"params": self._core.get_encoder_params(), "lr": lr},
+                {"params": self._core.get_all_head_params(), "lr": lr * head_lr_scale},
             ],
             weight_decay=self._cfg("weight_decay", "WEIGHT_DECAY", default=1e-5),
         )
@@ -607,14 +889,17 @@ class SurrogateTrainer:
         # Phase 1: Data-Only
         phase1_history = self._run_physics_phase1(train_loader, val_loader)
         self.history.phase_histories["phase1"] = phase1_history
+        self.history.absorb(phase1_history)
 
         # Phase 2: Physics Ramp
         phase2_history = self._run_physics_phase2(train_loader, val_loader)
         self.history.phase_histories["phase2"] = phase2_history
+        self.history.absorb(phase2_history)
 
         # Phase 3: Full Physics
         phase3_history = self._run_physics_phase3(train_loader, val_loader)
         self.history.phase_histories["phase3"] = phase3_history
+        self.history.absorb(phase3_history)
 
         self.history.training_time = time.time() - start_time
 
@@ -699,8 +984,8 @@ class SurrogateTrainer:
 
         self.optimizer = torch.optim.AdamW(
             [
-                {"params": self.model.get_encoder_params(), "lr": lr},
-                {"params": self.model.get_all_head_params(), "lr": lr * head_lr_scale},
+                {"params": self._core.get_encoder_params(), "lr": lr},
+                {"params": self._core.get_all_head_params(), "lr": lr * head_lr_scale},
             ],
             weight_decay=self._cfg("weight_decay", "WEIGHT_DECAY", default=1e-5),
         )
@@ -766,8 +1051,8 @@ class SurrogateTrainer:
 
         self.optimizer = torch.optim.AdamW(
             [
-                {"params": self.model.get_encoder_params(), "lr": lr},
-                {"params": self.model.get_all_head_params(), "lr": lr * head_lr_scale},
+                {"params": self._core.get_encoder_params(), "lr": lr},
+                {"params": self._core.get_all_head_params(), "lr": lr * head_lr_scale},
             ],
             weight_decay=self._cfg("weight_decay", "WEIGHT_DECAY", default=1e-5),
         )
@@ -868,6 +1153,12 @@ class SurrogateTrainer:
 
     def _forward_batch(self, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Forward pass for a single batch (Phase 1-4)."""
+        # Multi-rate mode is phase-agnostic: any phase 1-4 model exposing the
+        # forward_multirate contract trains on per-group targets.
+        if getattr(self._core, "multi_rate", False) and hasattr(
+                self._core, "forward_multirate"):
+            return self._forward_batch_multirate(batch)
+
         if self.phase == "lstm":
             x = batch["x"].to(self.device, non_blocking=True)
             y = batch["y"].to(self.device, non_blocking=True)
@@ -927,30 +1218,98 @@ class SurrogateTrainer:
         else:
             raise ValueError(f"Unknown phase for _forward_batch: {self.phase}")
 
+    def _forward_batch_multirate(
+        self, batch: Dict[str, torch.Tensor],
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Phase-agnostic multi-rate forward + per-group loss (Phase 1-4).
+
+        Consumes the chunk-store batch (per-branch ``u_hist__{b}``/``y_hist__{b}``,
+        per-group ``y_delta_{suf}`` targets) exactly like the federated path, so
+        every phase trains on the identical multi-rate task.
+        """
+        dev = self.device
+        branch_inputs = self._branch_inputs(batch)
+        # Called through self.model (the DDP wrapper when distributed) so the
+        # backward pass all-reduces gradients; the model's forward() dispatches
+        # a dict argument to forward_multirate.
+        output = self.model(branch_inputs)
+
+        delta = self._cfg("huber_delta", "HUBER_DELTA", default=0.5)
+        total = torch.tensor(0.0, device=dev)
+        raw_total = 0.0
+        loss_dict: Dict[str, float] = {}
+        for h in self.ALL_HEAD_NAMES:
+            target_key = self.HEAD_TARGET_MAP[h]
+            if target_key not in batch:
+                continue
+            target = batch[target_key].to(dev, non_blocking=True)
+            pred = output[self.HEAD_PRED_MAP[h]]
+            head_loss = nn.functional.huber_loss(
+                pred.float(), target.float(), delta=delta)
+            total = total + self._head_weight(h) * head_loss
+            loss_dict[h] = head_loss.item()      # RAW per-head, for reporting
+            raw_total += loss_dict[h]
+        # "total" is the quantity actually optimised AND the one EarlyStopping
+        # monitors, so weighting it is what makes early stopping track the
+        # channels that can still improve. "raw_total" preserves the old
+        # unweighted sum so runs stay comparable across the change.
+        loss_dict["total"] = float(total.item())
+        loss_dict["raw_total"] = raw_total
+        return total, loss_dict
+
+    def _federated_forward(self, batch):
+        """
+        Run the federated model for one batch, handling single- and multi-rate.
+
+        Returns ``(output, phys_pred, phys_last)`` where ``output`` holds the
+        per-head predictions (``pred_T``..), and ``phys_pred``/``phys_last`` are the
+        prediction tensor + raw last-state used for the physics loss (Phase 6):
+        ``predictions``/``last_dynamic`` (single-rate) or the co-located
+        ``predictions_phys``/``last_dynamic_phys`` (multi-rate physics grid).
+        """
+        dev = self.device
+        if getattr(self._core, "multi_rate", False):
+            branch_inputs = self._branch_inputs(batch)
+            want_phys = self.pred_to_physics is not None
+            # Through self.model, not self._core: see the _core docstring.
+            output = self.model(branch_inputs, physics=want_phys)
+            phys_pred = output.get("predictions_phys")
+            phys_last = (batch["last_dynamic_phys"].to(dev, non_blocking=True)
+                         if "last_dynamic_phys" in batch else None)
+        else:
+            u_hist = batch["u_hist"].to(dev, non_blocking=True)
+            y_hist = batch["y_hist"].to(dev, non_blocking=True)
+            output = self.model(u_hist, y_hist)
+            phys_pred = output.get("predictions")
+            phys_last = (batch["last_dynamic"].to(dev, non_blocking=True)
+                         if "last_dynamic" in batch else None)
+        return output, phys_pred, phys_last
+
     def _train_epoch_federated(self, loader: DataLoader) -> Dict[str, float]:
         """Training epoch for Federated model (Phase 5)."""
         self.model.train()
         losses = {h: 0.0 for h in self.ALL_HEAD_NAMES}
         losses["total"] = 0.0
+        losses["raw_total"] = 0.0
         n_batches = 0
         gradient_clip = self._cfg("gradient_clip", "GRADIENT_CLIP", default=1.0)
 
         for batch in loader:
-            u_hist = batch["u_hist"].to(self.device, non_blocking=True)
-            y_hist = batch["y_hist"].to(self.device, non_blocking=True)
-
             self.optimizer.zero_grad()
 
             with autocast(enabled=self.use_amp):
-                output = self.model(u_hist, y_hist)
+                output, _, _ = self._federated_forward(batch)
 
                 batch_loss = torch.tensor(0.0, device=self.device)
+                raw_batch = 0.0
+
                 for head_name in self.ALL_HEAD_NAMES:
                     target = batch[self.HEAD_TARGET_MAP[head_name]].to(self.device, non_blocking=True)
                     pred = output[self.HEAD_PRED_MAP[head_name]]
                     head_loss = self.criterion._loss(pred, target)
-                    batch_loss = batch_loss + head_loss
-                    losses[head_name] += head_loss.item()
+                    batch_loss = batch_loss + self._head_weight(head_name) * head_loss  # weighted total (tensor)
+                    losses[head_name] += head_loss.item()                               # RAW logging (float)
+                    raw_batch += head_loss.item()
 
             if torch.isnan(batch_loss):
                 continue
@@ -967,6 +1326,7 @@ class SurrogateTrainer:
                 self.optimizer.step()
 
             losses["total"] += batch_loss.item()
+            losses["raw_total"] += raw_batch
             n_batches += 1
 
         return {k: v / max(n_batches, 1) for k, v in losses.items()}
@@ -977,24 +1337,25 @@ class SurrogateTrainer:
         self.model.eval()
         losses = {h: 0.0 for h in self.ALL_HEAD_NAMES}
         losses["total"] = 0.0
+        losses["raw_total"] = 0.0
         n_batches = 0
 
         for batch in loader:
-            u_hist = batch["u_hist"].to(self.device, non_blocking=True)
-            y_hist = batch["y_hist"].to(self.device, non_blocking=True)
-
             with autocast(enabled=self.use_amp):
-                output = self.model(u_hist, y_hist)
+                output, _, _ = self._federated_forward(batch)
 
             batch_loss = 0.0
+            raw_batch = 0.0
             for head_name in self.ALL_HEAD_NAMES:
                 target = batch[self.HEAD_TARGET_MAP[head_name]].to(self.device, non_blocking=True)
                 pred = output[self.HEAD_PRED_MAP[head_name]]
-                head_loss = self.criterion._loss(pred, target).item()
-                losses[head_name] += head_loss
-                batch_loss += head_loss
+                head_loss = self.criterion._loss(pred, target).item()             # float
+                losses[head_name] += head_loss                                    # RAW logging
+                batch_loss += self._head_weight(head_name) * head_loss            # weighted total
+                raw_batch += head_loss
 
             losses["total"] += batch_loss
+            losses["raw_total"] += raw_batch
             n_batches += 1
 
         return {k: v / max(n_batches, 1) for k, v in losses.items()}
@@ -1007,42 +1368,44 @@ class SurrogateTrainer:
         """Training epoch with physics constraints (Phase 6)."""
         self.model.train()
         losses = {h: 0.0 for h in self.ALL_HEAD_NAMES}
-        losses.update({"data_total": 0.0, "physics_total": 0.0, "combined_total": 0.0})
+        losses.update({"data_total": 0.0, "physics_total": 0.0,
+                       "combined_total": 0.0, "raw_total": 0.0})
         physics_accumulator: Dict[str, float] = {}
         n_batches = 0
         gradient_clip = self._cfg("gradient_clip", "GRADIENT_CLIP", default=1.0)
 
         for batch in loader:
-            u_hist = batch["u_hist"].to(self.device, non_blocking=True)
-            y_hist = batch["y_hist"].to(self.device, non_blocking=True)
-
             self.optimizer.zero_grad()
 
             with autocast(enabled=self.use_amp):
-                output = self.model(u_hist, y_hist)
+                output, phys_pred, phys_last = self._federated_forward(batch)
 
-                # Data loss
+                # Data loss. Applies the same per-head weighting as every other
+                # path — this branch used to sum the heads unweighted, so a
+                # phase-6 run's head_loss_weights were silently ignored.
                 data_loss = torch.tensor(0.0, device=self.device)
+                raw_batch = 0.0
                 for head_name in self.ALL_HEAD_NAMES:
                     target = batch[self.HEAD_TARGET_MAP[head_name]].to(self.device, non_blocking=True)
                     pred = output[self.HEAD_PRED_MAP[head_name]]
                     head_loss = self.criterion._loss(pred, target)
-                    data_loss = data_loss + head_loss
+                    data_loss = data_loss + self._head_weight(head_name) * head_loss
                     losses[head_name] += head_loss.item()
+                    raw_batch += head_loss.item()
 
-                # Physics loss
+                # Physics loss (single-rate: predictions/last_dynamic; multi-rate:
+                # co-located predictions_phys/last_dynamic_phys on the physics grid)
                 physics_loss = torch.tensor(0.0, device=self.device)
                 if (
                     physics_weight > 0.0
                     and self.pred_to_physics is not None
                     and self.physics_loss_calc is not None
-                    and "predictions" in output
+                    and phys_pred is not None
                 ):
-                    last_dynamic = batch["last_dynamic"].to(self.device, non_blocking=True)
                     raw_inputs = batch["raw_inputs_last"].to(self.device, non_blocking=True)
 
                     phys = self.pred_to_physics.convert(
-                        output["predictions"], last_dynamic, raw_inputs, self.device
+                        phys_pred, phys_last, raw_inputs, self.device
                     )
                     training_losses, _ = self.physics_loss_calc.compute_training_losses(phys)
                     physics_loss = self.physics_loss_calc.compute_weighted_total(training_losses)
@@ -1069,6 +1432,7 @@ class SurrogateTrainer:
             losses["data_total"] += data_loss.item()
             losses["physics_total"] += physics_loss.item()
             losses["combined_total"] += total_loss.item()
+            losses["raw_total"] += raw_batch
             n_batches += 1
 
         result = {k: v / max(n_batches, 1) for k, v in losses.items()}
@@ -1085,39 +1449,38 @@ class SurrogateTrainer:
         """Validation epoch with physics constraints (Phase 6)."""
         self.model.eval()
         losses = {h: 0.0 for h in self.ALL_HEAD_NAMES}
-        losses.update({"data_total": 0.0, "physics_total": 0.0, "combined_total": 0.0})
+        losses.update({"data_total": 0.0, "physics_total": 0.0,
+                       "combined_total": 0.0, "raw_total": 0.0})
         physics_accumulator: Dict[str, float] = {}
         n_batches = 0
 
         for batch in loader:
-            u_hist = batch["u_hist"].to(self.device, non_blocking=True)
-            y_hist = batch["y_hist"].to(self.device, non_blocking=True)
-
             with autocast(enabled=self.use_amp):
-                output = self.model(u_hist, y_hist)
+                output, phys_pred, phys_last = self._federated_forward(batch)
 
-            # Data loss
+            # Data loss (weighted, mirroring _train_epoch_physics)
             data_loss = 0.0
+            raw_batch = 0.0
             for head_name in self.ALL_HEAD_NAMES:
                 target = batch[self.HEAD_TARGET_MAP[head_name]].to(self.device, non_blocking=True)
                 pred = output[self.HEAD_PRED_MAP[head_name]]
                 head_loss = self.criterion._loss(pred, target).item()
                 losses[head_name] += head_loss
-                data_loss += head_loss
+                data_loss += self._head_weight(head_name) * head_loss
+                raw_batch += head_loss
 
-            # Physics loss
+            # Physics loss (single- or multi-rate; see _federated_forward)
             physics_loss = 0.0
             if (
                 physics_weight > 0.0
                 and self.pred_to_physics is not None
                 and self.physics_loss_calc is not None
-                and "predictions" in output
+                and phys_pred is not None
             ):
-                last_dynamic = batch["last_dynamic"].to(self.device, non_blocking=True)
                 raw_inputs = batch["raw_inputs_last"].to(self.device, non_blocking=True)
 
                 phys = self.pred_to_physics.convert(
-                    output["predictions"], last_dynamic, raw_inputs, self.device
+                    phys_pred, phys_last, raw_inputs, self.device
                 )
                 training_losses, _ = self.physics_loss_calc.compute_training_losses(phys)
                 physics_loss = self.physics_loss_calc.compute_weighted_total(training_losses).item()
@@ -1128,6 +1491,7 @@ class SurrogateTrainer:
             losses["data_total"] += data_loss
             losses["physics_total"] += physics_loss
             losses["combined_total"] += data_loss + physics_weight * physics_loss
+            losses["raw_total"] += raw_batch
             n_batches += 1
 
         result = {k: v / max(n_batches, 1) for k, v in losses.items()}

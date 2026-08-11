@@ -553,6 +553,10 @@ class FederatedNormalizer:
         self.input_normalizer = ZScoreNormalizer()
         self.output_normalizer = ZScoreNormalizer()
         self.delta_normalizer = DeltaNormalizer(scale_factor=scale_factor)
+        # Multi-rate: one DeltaNormalizer per sampling rate, each fit on the
+        # already-decimated series at that rate (subsample_factor=1). Empty in the
+        # single-rate path, where ``delta_normalizer`` alone is used.
+        self.delta_by_rate: Dict[int, DeltaNormalizer] = {}
         self.input_cols: List[str] = []
         self.output_cols: List[str] = []
         self.is_fitted = False
@@ -589,19 +593,77 @@ class FederatedNormalizer:
         self.input_normalizer.fit(input_data, input_cols)
         self.output_normalizer.fit(output_data, output_cols)
         self.delta_normalizer.fit(output_data, output_cols, self.subsample_factor)
-        
+
         self.is_fitted = True
         return self
-    
+
+    def fit_multirate(
+        self,
+        input_base: np.ndarray,
+        dynamic_by_rate: Dict[int, np.ndarray],
+        input_cols: List[str],
+        output_cols: List[str],
+    ) -> 'FederatedNormalizer':
+        """
+        Fit normalizers from already-decimated memmap-store arrays.
+
+        ZScore stats (rate-insensitive) are fit on the finest available rate;
+        a separate :class:`DeltaNormalizer` is fit per rate on that rate's
+        decimated dynamic data with ``subsample_factor=1`` — which equals
+        ``[::rate]``-then-diff on the native series, so per-group delta scales are
+        correct for each group's own grid. ``delta_normalizer`` is set to the
+        finest rate so single-rate / rate-agnostic callers keep working.
+
+        Parameters
+        ----------
+        input_base : np.ndarray
+            Input data at the finest rate (concatenated over train chunks).
+        dynamic_by_rate : Dict[int, np.ndarray]
+            Dynamic (output) data per rate, concatenated over train chunks.
+        input_cols, output_cols : List[str]
+            Column names (output_cols = all dynamic, in store order).
+        """
+        if not dynamic_by_rate:
+            raise ValueError("fit_multirate requires at least one rate.")
+        self.input_cols = input_cols
+        self.output_cols = output_cols
+        base = min(dynamic_by_rate)
+
+        self.input_normalizer.fit(input_base, input_cols)
+        self.output_normalizer.fit(dynamic_by_rate[base], output_cols)
+
+        self.delta_by_rate = {}
+        for r, dyn in dynamic_by_rate.items():
+            self.delta_by_rate[r] = DeltaNormalizer(scale_factor=self.scale_factor).fit(
+                dyn, output_cols, subsample_factor=1
+            )
+        # Default for rate-agnostic callers (legacy single-rate eval/UQ).
+        self.delta_normalizer = self.delta_by_rate[base]
+        self.is_fitted = True
+        return self
+
+    def _delta_for(self, rate: Optional[int]) -> DeltaNormalizer:
+        """Pick the DeltaNormalizer for ``rate`` (falls back to the default)."""
+        if rate is not None and rate in self.delta_by_rate:
+            return self.delta_by_rate[rate]
+        return self.delta_normalizer
+
     def get_delta_target(
         self,
         future_data: np.ndarray,
         last_data: np.ndarray,
         col_names: List[str],
+        rate: Optional[int] = None,
     ) -> np.ndarray:
         """
-        Compute normalized delta targets: (future - last) / scale.
-        
+        Compute normalized **consecutive** delta targets.
+
+        ``delta_k = (future_k - future_{k-1}) / scale`` with ``future_{-1} = last``,
+        so ``last + cumsum(deltas * scale)`` (see :meth:`inverse_delta`) exactly
+        reconstructs the absolute trajectory. This is the consistent convention
+        across the codebase; it coincides with the old relative-to-last form only
+        at K=1.
+
         Parameters
         ----------
         future_data : np.ndarray
@@ -610,24 +672,31 @@ class FederatedNormalizer:
             Last known outputs of shape (batch, n_outputs)
         col_names : List[str]
             Output column names
-            
+        rate : int, optional
+            Sampling rate selecting the per-rate delta scale.
+
         Returns
         -------
         np.ndarray
-            Normalized delta targets
+            Normalized consecutive-delta targets
         """
+        delta = self._delta_for(rate)
+        # prev_k = future_{k-1}, with prev_0 = last
+        prev = np.concatenate(
+            [last_data[:, None, :], future_data[:, :-1, :]], axis=1
+        )
+        consec = (future_data - prev).astype(np.float32)
         targets = np.zeros_like(future_data, dtype=np.float32)
         for i, col in enumerate(col_names):
-            deltas = future_data[:, :, i] - last_data[:, i:i+1]
-            scale = self.delta_normalizer.get_scale(col)
-            targets[:, :, i] = deltas / scale
+            targets[:, :, i] = consec[:, :, i] / delta.get_scale(col)
         return targets
-    
+
     def inverse_delta(
         self,
         predictions: np.ndarray,
         last_data: np.ndarray,
         col_names: List[str],
+        rate: Optional[int] = None,
     ) -> np.ndarray:
         """
         Convert normalized deltas back to absolute values.
@@ -646,18 +715,20 @@ class FederatedNormalizer:
         np.ndarray
             Absolute predictions
         """
+        delta = self._delta_for(rate)
         absolute = np.zeros_like(predictions, dtype=np.float32)
         for i, col in enumerate(col_names):
-            scale = self.delta_normalizer.get_scale(col)
+            scale = delta.get_scale(col)
             denorm_deltas = predictions[:, :, i] * scale
             absolute[:, :, i] = last_data[:, i:i+1] + np.cumsum(denorm_deltas, axis=1)
         return absolute
-    
+
     def inverse_delta_torch(
         self,
         predictions: 'torch.Tensor',
         last_data: 'torch.Tensor',
         col_names: List[str],
+        rate: Optional[int] = None,
     ) -> 'torch.Tensor':
         """
         Convert normalized deltas back to absolute values (differentiable torch version).
@@ -683,13 +754,14 @@ class FederatedNormalizer:
             raise ImportError("inverse_delta_torch requires PyTorch")
         
         B, K, D = predictions.shape
+        delta = self._delta_for(rate)
         absolute = torch.zeros_like(predictions)
-        
+
         for i, col in enumerate(col_names):
-            scale = self.delta_normalizer.get_scale(col)
+            scale = delta.get_scale(col)
             denorm_deltas = predictions[:, :, i] * scale
             absolute[:, :, i] = last_data[:, i].unsqueeze(1) + torch.cumsum(denorm_deltas, dim=1)
-        
+
         return absolute
     
     def to_dict(self) -> Dict[str, Any]:
@@ -703,6 +775,7 @@ class FederatedNormalizer:
             'input_normalizer': self.input_normalizer.to_dict(),
             'output_normalizer': self.output_normalizer.to_dict(),
             'delta_normalizer': self.delta_normalizer.to_dict(),
+            'delta_by_rate': {str(r): d.to_dict() for r, d in self.delta_by_rate.items()},
             'is_fitted': self.is_fitted,
         }
     
@@ -718,6 +791,10 @@ class FederatedNormalizer:
         normalizer.input_normalizer = ZScoreNormalizer.from_dict(d['input_normalizer'])
         normalizer.output_normalizer = ZScoreNormalizer.from_dict(d['output_normalizer'])
         normalizer.delta_normalizer = DeltaNormalizer.from_dict(d['delta_normalizer'])
+        normalizer.delta_by_rate = {
+            int(r): DeltaNormalizer.from_dict(dd)
+            for r, dd in d.get('delta_by_rate', {}).items()
+        }
         normalizer.is_fitted = d.get('is_fitted', True)
         return normalizer
     

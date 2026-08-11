@@ -119,11 +119,16 @@ class PredictionToPhysics:
         column_info: Dict[str, Any],
         normalizer: Any,  # FederatedNormalizer
         config: FederatedConfig,
+        rate: Optional[int] = None,
     ):
         self.column_info = column_info
         self.normalizer = normalizer
         self.config = config
         self.num_cdus = config.num_cdus
+        # Delta scale to use when denormalizing predictions. For the multi-rate
+        # physics grid this is the physics_rate scale; rate=None keeps the legacy
+        # single-rate default.
+        self.rate = rate
 
         # Pre-compute index maps: output_type → indices in dynamic_cols
         self.type_indices = column_info.get('type_indices', {})
@@ -143,10 +148,14 @@ class PredictionToPhysics:
             elif 't_ext' in col_lower:
                 self.t_ext_input_idx = i
 
-        # Pre-compute delta scales as tensor for fast conversion
+        # Pre-compute delta scales as tensor for fast conversion (rate-aware)
         dynamic_cols = column_info['dynamic_cols']
+        if rate is not None and hasattr(normalizer, '_delta_for'):
+            _delta = normalizer._delta_for(rate)
+        else:
+            _delta = normalizer.delta_normalizer
         self.delta_scales = torch.tensor(
-            [normalizer.delta_normalizer.get_scale(col) for col in dynamic_cols],
+            [_delta.get_scale(col) for col in dynamic_cols],
             dtype=torch.float32,
         )
 
@@ -602,10 +611,14 @@ class PhysicsInformedFederatedDeepMMNet(FederatedDeepMMNet):
         normalizer : FederatedNormalizer
             Fitted normalizer for converting predictions
         """
+        # Multi-rate physics runs on the shared physics grid, so denormalize with
+        # the physics_rate delta scales; single-rate keeps the default.
+        rate = self.config.physics_rate if getattr(self.config, 'multi_rate', False) else None
         self.pred_to_physics = PredictionToPhysics(
             column_info=self._get_column_info(),
             normalizer=normalizer,
             config=self.config,
+            rate=rate,
         )
 
     def _get_column_info(self) -> Dict[str, Any]:
@@ -702,7 +715,35 @@ class PhysicsInformedFederatedDeepMMNet(FederatedDeepMMNet):
             result['physics_loss'] = physics_loss
             result['physics_training_losses'] = training_losses
             result['physics_monitoring_losses'] = monitoring_losses
-        
+
+        return result
+
+    def forward_with_physics_multirate(
+        self,
+        branch_inputs: Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+        last_dynamic_phys: torch.Tensor,
+        raw_inputs_last: torch.Tensor,
+        active_heads: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Multi-rate forward + physics on the shared physics grid.
+
+        Per-group predictions are returned on their own ``K`` grids (for the data
+        loss); the physics constraints — which couple thermal+hydraulic+power at the
+        same instant — are evaluated on the co-located ``predictions_phys`` grid
+        (W5b), using ``last_dynamic_phys`` and ``raw_inputs_last`` sampled at
+        ``physics_rate``.
+        """
+        result = self.forward_multirate(branch_inputs, active_heads, physics=True)
+        if 'predictions_phys' in result and self.pred_to_physics is not None:
+            physics_loss, training_losses, monitoring_losses = self.compute_physics_loss(
+                result['predictions_phys'],
+                last_dynamic_phys,
+                raw_inputs_last,
+            )
+            result['physics_loss'] = physics_loss
+            result['physics_training_losses'] = training_losses
+            result['physics_monitoring_losses'] = monitoring_losses
         return result
 
     @classmethod

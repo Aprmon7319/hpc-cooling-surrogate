@@ -12,7 +12,7 @@ from typing import Optional, Dict, Any
 import torch
 import torch.nn as nn
 
-from .configs import LSTMConfig
+from .configs import LSTMConfig, zero_persistence_heads
 
 
 class TemporalAttention(nn.Module):
@@ -188,6 +188,112 @@ class BaselineLSTM(nn.Module):
         )
 
 
+class _BranchLSTMEncoder(nn.Module):
+    """The BaselineLSTM encoder stack (proj -> LSTM -> norm -> attention)
+    packaged per branch for multi-rate mode."""
+
+    def __init__(self, input_size: int, hidden_size: int, num_layers: int,
+                 dropout: float):
+        super().__init__()
+        self.input_proj = nn.Sequential(
+            nn.Linear(input_size, hidden_size),
+            nn.LayerNorm(hidden_size),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+        )
+        self.lstm = nn.LSTM(
+            input_size=hidden_size, hidden_size=hidden_size,
+            num_layers=num_layers, batch_first=True,
+            dropout=dropout if num_layers > 1 else 0,
+        )
+        self.lstm_norm = nn.LayerNorm(hidden_size)
+        self.attention = TemporalAttention(hidden_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.input_proj(x)
+        out, _ = self.lstm(x)
+        return self.attention(self.lstm_norm(out))       # (B, hidden)
+
+
+class MultiRateLSTM(nn.Module):
+    """Phase 1 on the multi-rate task, keeping its identity: LSTM+attention
+    encoding and DIRECT MLP decoding (no basis expansion, no trunk).
+
+    One encoder per branch id over concat(u_hist, y_hist) at that branch's
+    (rate, history); branch contexts are concatenated and each head decodes
+    the fused context straight to its own ``(K_h, n_h)`` delta grid.
+    """
+
+    def __init__(self, config: LSTMConfig, column_info: Dict[str, Any]):
+        super().__init__()
+        from .multirate import head_layout
+
+        self.config = config
+        self.multi_rate = True
+        self.layout = head_layout(config, column_info)
+
+        n_in = len(column_info['input_cols'])
+        n_dyn = len(column_info['dynamic_cols'])
+        hidden = config.lstm_hidden_size
+        branch_ids = sorted(set(config.encoder_groups.values()))
+        self.branch_ids = branch_ids
+
+        self.branches = nn.ModuleDict({
+            b: _BranchLSTMEncoder(n_in + n_dyn, hidden,
+                                  config.lstm_num_layers, config.lstm_dropout)
+            for b in branch_ids
+        })
+
+        fused = hidden * len(branch_ids)
+        self.heads = nn.ModuleDict({
+            h: nn.Sequential(
+                nn.Linear(fused, hidden * 2),
+                nn.LayerNorm(hidden * 2),
+                nn.ReLU(),
+                nn.Dropout(config.lstm_dropout),
+                nn.Linear(hidden * 2, hidden),
+                nn.ReLU(),
+                nn.Dropout(config.lstm_dropout),
+                nn.Linear(hidden, spec['K'] * spec['n_outputs']),
+            )
+            for h, spec in self.layout.items()
+        })
+        self._init_weights()
+
+    def _init_weights(self):
+        for name, param in self.named_parameters():
+            if 'weight' in name and param.dim() >= 2:
+                nn.init.xavier_uniform_(param)
+            elif 'bias' in name:
+                nn.init.zeros_(param)
+
+    def forward_multirate(
+        self, branch_inputs: Dict[str, Any],
+    ) -> Dict[str, torch.Tensor]:
+        ctx = torch.cat(
+            [self.branches[b](torch.cat([u, y], dim=-1))
+             for b, (u, y) in sorted(branch_inputs.items())],
+            dim=-1,
+        )
+        out: Dict[str, torch.Tensor] = {}
+        for h, spec in self.layout.items():
+            pred = self.heads[h](ctx)
+            out[spec['pred_key']] = pred.view(-1, spec['K'], spec['n_outputs'])
+        return zero_persistence_heads(
+            out, {h: s['pred_key'] for h, s in self.layout.items()},
+            self.config.persistence_heads)
+
+    def forward(self, *args, **kwargs):
+        # See MultiRateOperator.forward: DDP drives the model through
+        # __call__ -> forward(), so the multi-rate entry point must be
+        # reachable that way or gradients are never all-reduced.
+        if args and isinstance(args[0], dict):
+            return self.forward_multirate(*args, **kwargs)
+        raise RuntimeError(
+            "MultiRateLSTM is a multi-rate model; use "
+            "forward_multirate({branch_id: (u_hist_b, y_hist_b)}).")
+
+
 def lstm(
     config: LSTMConfig,
     input_size: Optional[int] = None,
@@ -211,8 +317,14 @@ def lstm(
     Returns
     -------
     BaselineLSTM
-        Instantiated model
+        Instantiated model (``MultiRateLSTM`` when ``config.multi_rate``)
     """
+    # Multi-rate mode: group-structured model on the chunk-store task
+    if getattr(config, 'multi_rate', False):
+        if column_info is None:
+            raise ValueError("multi-rate lstm requires column_info")
+        return MultiRateLSTM(config, column_info)
+
     # Infer sizes from column_info if not provided
     if column_info is not None:
         if input_size is None:
@@ -230,6 +342,7 @@ def lstm(
 
 __all__ = [
     'BaselineLSTM',
+    'MultiRateLSTM',
     'TemporalAttention',
     'lstm',
 ]

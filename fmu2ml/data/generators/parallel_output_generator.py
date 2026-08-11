@@ -52,7 +52,8 @@ def process_chunk(
     system_name: str = 'marconi100',
     stabilization_hours: int = 2,
     step_size: int = 1,
-    stabilization_threshold: float = 0.1
+    stabilization_threshold: float = 0.1,
+    flush_every: int = 0
 ) -> Dict:
     """Process chunk using FMUOutputGenerator"""
     
@@ -106,13 +107,19 @@ def process_chunk(
             output_df = generator.generate_from_input(
                 input_data=df,
                 output_file=output_file,
-                save_stabilization=False
+                save_stabilization=False,
+                flush_every=flush_every
             )
             
-            logger.info(f"[Chunk {chunk_id}] Output shape: {output_df.shape}")
+            if output_df is not None:
+                logger.info(f"[Chunk {chunk_id}] Output shape: {output_df.shape}")
+            else:
+                logger.info(f"[Chunk {chunk_id}] Output streamed to {output_file}")
         
         # Clean up
-        del df, output_df
+        del df
+        if output_df is not None:
+            del output_df
         gc.collect()
         
         # Calculate statistics

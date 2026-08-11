@@ -17,6 +17,7 @@ import torch.nn as nn
 
 from .configs import DomainDeepONetConfig, DOMAIN_OUTPUTS
 from .deeponet import FourierFeatures
+from .multirate import MultiRateOperatorModel
 
 
 class DomainBranchNetwork(nn.Module):
@@ -338,6 +339,24 @@ class DomainDeepONet(nn.Module):
         )
 
 
+class MultiRateDomainDeepONet(MultiRateOperatorModel):
+    """Phase 4 on the multi-rate task: the operator core with phase 4's
+    domain-head identity on every group — per-output scale+bias and a sigmoid
+    skip gate (``head_mode='skip'``). The single-domain restriction of the
+    legacy model is lifted: each canonical group IS a domain head here."""
+
+    def __init__(self, config: DomainDeepONetConfig, column_info: Dict[str, Any]):
+        super().__init__(
+            config, column_info, head_mode='skip',
+            encoder_hidden=config.branch_lstm_hidden,
+            encoder_layers=config.branch_lstm_layers,
+            n_basis=config.basis_dim,
+            trunk_hidden=config.trunk_hidden_sizes[0] if config.trunk_hidden_sizes else 64,
+            n_fourier=getattr(config, 'trunk_n_fourier', 8),
+            dropout=config.branch_lstm_dropout,
+        )
+
+
 def domain_deeponet(
     config: DomainDeepONetConfig,
     input_size: Optional[int] = None,
@@ -361,8 +380,14 @@ def domain_deeponet(
     Returns
     -------
     DomainDeepONet
-        Instantiated model
+        Instantiated model (``MultiRateDomainDeepONet`` when ``config.multi_rate``)
     """
+    # Multi-rate mode: group-structured model on the chunk-store task
+    if getattr(config, 'multi_rate', False):
+        if column_info is None:
+            raise ValueError("multi-rate domain_deeponet requires column_info")
+        return MultiRateDomainDeepONet(config, column_info)
+
     output_cols = None
     
     if column_info is not None:
@@ -439,6 +464,7 @@ __all__ = [
     'DomainBranchNetwork',
     'DomainTrunkNetwork',
     'DomainDeepONet',
+    'MultiRateDomainDeepONet',
     'domain_deeponet',
     'create_domain_models',
 ]

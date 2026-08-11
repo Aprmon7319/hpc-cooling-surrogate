@@ -10,6 +10,7 @@ from .configs import (
     SystemName,
     DomainType,
     SurrogateConfig,
+    MultiRateSpec,
     LSTMConfig,
     DeepONetConfig,
     HybridDeepONetConfig,
@@ -32,9 +33,19 @@ from .configs import (
     HEAD_TYPES,
 )
 
+# Shared multi-rate plumbing (phases 1-4 multi-rate variants)
+from .multirate import (
+    HEAD_META,
+    head_layout,
+    BranchEncoderBank,
+    OperatorHead,
+    MultiRateOperatorModel,
+)
+
 # Phase 1: Baseline LSTM
 from .lstm import (
     BaselineLSTM,
+    MultiRateLSTM,
     TemporalAttention,
     lstm,
 )
@@ -47,6 +58,7 @@ from .deeponet import (
     TemporalDeepONet,
     AlgebraicPathway,
     BasicDeepONet,
+    MultiRateDeepONet,
     deeponet,
 )
 
@@ -56,6 +68,7 @@ from .hybrid_deeponet import (
     AlgebraicPathwayWithCDU,
     TemporalDeepONetWithFixes,
     HybridDeepONet,
+    MultiRateHybridDeepONet,
     hybrid_deeponet,
 )
 
@@ -64,6 +77,7 @@ from .domain_deeponet import (
     DomainBranchNetwork,
     DomainTrunkNetwork,
     DomainDeepONet,
+    MultiRateDomainDeepONet,
     domain_deeponet,
     create_domain_models,
 )
@@ -88,6 +102,13 @@ from .federated_pi import (
     federated_pi,
 )
 
+# PI3NN: OOD-aware prediction intervals (wraps the federated mean model)
+from .pi3nn import (
+    PI3NNBoundHead,
+    FederatedPI3NN,
+    federated_pi3nn,
+)
+
 # Custom architecture building and registry
 from .builder import build, CustomArchitectureBuilder
 from .registry import SurrogateRegistry, list_architectures
@@ -99,6 +120,11 @@ def get_architecture(name: str):
 
 
 __all__ = [
+    'HEAD_META',
+    'head_layout',
+    'BranchEncoderBank',
+    'OperatorHead',
+    'MultiRateOperatorModel',
     # Enums
     'OutputType',
     'SystemName',
@@ -106,6 +132,7 @@ __all__ = [
     
     # Config classes
     'SurrogateConfig',
+    'MultiRateSpec',
     'LSTMConfig',
     'DeepONetConfig',
     'HybridDeepONetConfig',
@@ -137,6 +164,7 @@ __all__ = [
     
     # Phase 1: LSTM
     'BaselineLSTM',
+    'MultiRateLSTM',
     'TemporalAttention',
     'lstm',
     
@@ -147,6 +175,7 @@ __all__ = [
     'TemporalDeepONet',
     'AlgebraicPathway',
     'BasicDeepONet',
+    'MultiRateDeepONet',
     'deeponet',
     
     # Phase 3: Hybrid DeepONet
@@ -154,12 +183,14 @@ __all__ = [
     'AlgebraicPathwayWithCDU',
     'TemporalDeepONetWithFixes',
     'HybridDeepONet',
+    'MultiRateHybridDeepONet',
     'hybrid_deeponet',
     
     # Phase 4: Domain DeepONet
     'DomainBranchNetwork',
     'DomainTrunkNetwork',
     'DomainDeepONet',
+    'MultiRateDomainDeepONet',
     'domain_deeponet',
     'create_domain_models',
     
@@ -178,7 +209,12 @@ __all__ = [
     'PhysicsLossCalculator',
     'PhysicsInformedFederatedDeepMMNet',
     'federated_pi',
-    
+
+    # PI3NN prediction intervals
+    'PI3NNBoundHead',
+    'FederatedPI3NN',
+    'federated_pi3nn',
+
     # Custom architecture building
     'build',
     'CustomArchitectureBuilder',

@@ -503,6 +503,64 @@ class InputSequenceBuilder:
         
         return q_flow, t_air, t_ext, phase
     
+    def _generate_job_pulse(
+        self,
+        scenario: ScenarioSpec,
+        rng: np.random.RandomState
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Generate arrays for job square-pulse train scenario"""
+        n_steps = scenario.duration_seconds // self.config.timestep_seconds
+        params = scenario.pulse_params
+        prng = np.random.RandomState(params['seed'])
+
+        base = params['baseline']
+        amp = params['amplitude']
+        ramp_steps = max(params['ramp_s'] // self.config.timestep_seconds, 1)
+
+        q_fraction = np.full(n_steps, base, dtype=np.float64)
+
+        def _pulse(start, length, amplitude):
+            """Add one trapezoidal pulse starting at `start` for `length` steps."""
+            end = min(start + length, n_steps)
+            if end <= start:
+                return
+            up = np.linspace(0, np.pi, min(ramp_steps, end - start))
+            q_fraction[start:start + len(up)] += amplitude * 0.5 * (1 - np.cos(up))
+            hold_start = start + len(up)
+            down_start = max(end - ramp_steps, hold_start)
+            q_fraction[hold_start:down_start] += amplitude
+            down = np.linspace(0, np.pi, end - down_start)
+            q_fraction[down_start:end] += amplitude * 0.5 * (1 + np.cos(down))
+
+        if params['flavor'] == 'regular':
+            dwell = max(params['dwell_s'] // self.config.timestep_seconds, 2)
+            period = max(int(dwell / max(params['duty'], 0.05)), dwell + 2)
+            start = prng.randint(0, period)
+            while start < n_steps:
+                _pulse(start, dwell, amp)
+                start += period
+        else:  # poisson: random arrivals, exponential dwell, varied amplitude
+            rate = params['arrival_rate_hz'] * self.config.timestep_seconds
+            mean_dwell = max(params['dwell_s'] // self.config.timestep_seconds, 2)
+            i = prng.randint(0, int(1.0 / max(rate, 1e-6)))
+            while i < n_steps:
+                dwell = max(int(prng.exponential(mean_dwell)), 2)
+                _pulse(i, dwell, amp * prng.uniform(0.5, 1.3))
+                i += dwell + int(prng.exponential(1.0 / max(rate, 1e-6)))
+
+        q_fraction = np.clip(q_fraction, 0.05, 1.0)
+        q_min_w = self.config.q_flow_min_kw * 1000
+        q_range_w = (self.config.q_flow_max_kw - self.config.q_flow_min_kw) * 1000
+        q_flow = q_min_w + q_fraction * q_range_w
+
+        op = scenario.operating_points[0]
+        t_air = self._generate_realistic_t_air(op.t_air_k, n_steps, rng,
+                                               noise_amplitude=1.0)
+        t_ext = np.full(n_steps, op.t_ext_k)
+        phase = np.full(n_steps, Phase.STEADY_STATE.value)
+
+        return q_flow, t_air, t_ext, phase
+
     def _generate_transition_ramp(
         self,
         from_op: OperatingPoint,
@@ -548,6 +606,7 @@ class InputSequenceBuilder:
             ScenarioType.T_EXT_STEP: self._generate_t_ext_step,
             ScenarioType.T_EXT_RAMP: self._generate_t_ext_ramp,
             ScenarioType.COMBINED_STRESS: self._generate_combined_stress,
+            ScenarioType.JOB_PULSE: self._generate_job_pulse,
         }
         
         prev_end_point = None
@@ -655,14 +714,46 @@ class InputSequenceBuilder:
         
         return pd.DataFrame(data)
     
+    @staticmethod
+    def _bridge_seams(arr: np.ndarray, seams: List[int], half_steps: int = 30) -> np.ndarray:
+        """
+        Replace the discontinuity at each seam index with a linear bridge over
+        ±half_steps. Circular shifts and tiling create unphysical instantaneous
+        jumps where the sequence end meets its beginning; the FMU integrator
+        tolerates them but they are undesigned step events, so smooth them out.
+        """
+        n = len(arr)
+        for s in seams:
+            lo, hi = max(s - half_steps, 0), min(s + half_steps, n)
+            if hi - lo >= 2:
+                arr[lo:hi] = np.linspace(arr[lo], arr[hi - 1], hi - lo)
+        return arr
+
     def build_independent_cdu_sequences(
         self,
         all_scenarios: List[ScenarioSpec],
         total_duration_seconds: int,
-        sequencer: 'ScenarioSequencer'
+        sequencer: 'ScenarioSequencer',
+        t_ext_schedule: Optional[np.ndarray] = None,
+        global_load_factor: Optional[np.ndarray] = None,
     ) -> pd.DataFrame:
         """
         Build independent scenario sequences for each CDU using LHS sampling.
+
+        Parameters
+        ----------
+        t_ext_schedule : np.ndarray, optional
+            Designed plant-wide T_ext timeline (see
+            global_schedules.build_global_t_ext_schedule). When given, it IS
+            the exported shared T_ext. When None (legacy), CDU_01's
+            per-scenario T_ext trace is exported — an arbitrary byproduct of
+            that one CDU's scenario draw, kept only for reproducibility of old
+            datasets.
+        global_load_factor : np.ndarray, optional
+            Multiplicative common-mode factor applied to every CDU's Q_flow
+            (see global_schedules.build_global_load_factor). Restores
+            facility-scale aggregate-load dynamics that independent per-CDU
+            sampling averages away (~1/sqrt(N) common-mode attenuation).
         """
         n_cdus = self.config.n_cdus
         n_scenarios = len(all_scenarios)
@@ -739,21 +830,36 @@ class InputSequenceBuilder:
         target_length = max(max_length, min_length)
         
         data = {'timestep': np.arange(target_length)}
-        
-        # IMPORTANT: T_ext is SHARED across all CDUs (single FMU input)
-        # Use the FIRST CDU's T_ext as the shared value
-        # But blend contributions from different CDU scenarios for variety
-        first_cdu = list(cdu_sequences.keys())[0]
-        base_t_ext = cdu_sequences[first_cdu]['t_ext_k']
-        
-        # Pad/trim T_ext
-        if len(base_t_ext) < target_length:
-            repeats = int(np.ceil(target_length / len(base_t_ext)))
-            base_t_ext = np.tile(base_t_ext, repeats)[:target_length]
+
+        # T_ext is SHARED across all CDUs (single FMU input column).
+        if t_ext_schedule is not None:
+            # Designed plant-wide weather timeline (preferred).
+            from .global_schedules import fit_to_length
+            data['t_ext_k'] = fit_to_length(np.asarray(t_ext_schedule, dtype=float),
+                                            target_length)
         else:
-            base_t_ext = base_t_ext[:target_length]
-        
-        data['t_ext_k'] = base_t_ext
+            # Legacy: export the FIRST CDU's per-scenario T_ext trace.
+            first_cdu = list(cdu_sequences.keys())[0]
+            base_t_ext = cdu_sequences[first_cdu]['t_ext_k']
+
+            if len(base_t_ext) < target_length:
+                repeats = int(np.ceil(target_length / len(base_t_ext)))
+                seams = [k * len(base_t_ext) for k in range(1, repeats)]
+                base_t_ext = np.tile(base_t_ext, repeats)[:target_length]
+                base_t_ext = self._bridge_seams(base_t_ext.astype(float), seams)
+            else:
+                base_t_ext = base_t_ext[:target_length]
+
+            data['t_ext_k'] = base_t_ext
+
+        if global_load_factor is not None:
+            from .global_schedules import fit_to_length
+            load_factor = fit_to_length(np.asarray(global_load_factor, dtype=float),
+                                        target_length)
+        else:
+            load_factor = None
+        q_min_w = self.config.q_flow_min_kw * 1000
+        q_max_w = self.config.q_flow_max_kw * 1000
         
         phase_columns = {}
         scenario_type_columns = {}
@@ -766,26 +872,45 @@ class InputSequenceBuilder:
             phase = seq_data['phase']
             scenario_type = seq_data['scenario_type']
             
-            # Apply circular shift
-            if offset > 0 and len(q_flow) > offset:
+            # Apply circular shift (track the wrap seam for bridging below)
+            base_len = len(q_flow)
+            shift_seam = None
+            if offset > 0 and base_len > offset:
                 q_flow = np.concatenate([q_flow[offset:], q_flow[:offset]])
                 t_air = np.concatenate([t_air[offset:], t_air[:offset]])
                 phase = np.concatenate([phase[offset:], phase[:offset]])
                 scenario_type = np.concatenate([scenario_type[offset:], scenario_type[:offset]])
-            
-            # Pad/trim to target length
+                shift_seam = base_len - offset
+
+            # Pad/trim to target length (track tiling seams for bridging)
+            seams: List[int] = []
             if len(q_flow) < target_length:
                 repeats = int(np.ceil(target_length / len(q_flow)))
+                for k in range(repeats):
+                    if k > 0:
+                        seams.append(k * base_len)
+                    if shift_seam is not None:
+                        seams.append(k * base_len + shift_seam)
                 q_flow = np.tile(q_flow, repeats)[:target_length]
                 t_air = np.tile(t_air, repeats)[:target_length]
                 phase = np.tile(phase, repeats)[:target_length]
                 scenario_type = np.tile(scenario_type, repeats)[:target_length]
             else:
+                if shift_seam is not None:
+                    seams.append(shift_seam)
                 q_flow = q_flow[:target_length]
                 t_air = t_air[:target_length]
                 phase = phase[:target_length]
                 scenario_type = scenario_type[:target_length]
-            
+
+            seams = [s for s in seams if 0 < s < target_length]
+            q_flow = self._bridge_seams(q_flow.astype(float), seams)
+            t_air = self._bridge_seams(t_air.astype(float), seams)
+
+            # Common-mode facility events on top of the independent sequences
+            if load_factor is not None:
+                q_flow = np.clip(q_flow * load_factor, q_min_w, q_max_w)
+
             data[f'{cdu_name}_q_flow_w'] = q_flow
             data[f'{cdu_name}_t_air_k'] = t_air
             phase_columns[f'{cdu_name}_phase'] = phase

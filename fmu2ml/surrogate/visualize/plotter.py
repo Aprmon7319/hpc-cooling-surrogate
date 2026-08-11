@@ -25,6 +25,7 @@ import matplotlib
 import matplotlib.pyplot as plt
 import matplotlib.ticker as ticker
 from matplotlib.patches import Patch
+from matplotlib.lines import Line2D
 from matplotlib.colors import LogNorm
 
 # Type aliases
@@ -2140,6 +2141,1210 @@ def plot_phase_comparison(
 
 
 # ───────────────────────────────────────────────────────────────────────
+# Uncertainty Quantification Visualization (MC dropout / PI3NN)
+# ───────────────────────────────────────────────────────────────────────
+
+# Presentation colour convention for UQ traces (shared by all band plots).
+UQ_ACTUAL_COLOR = '#222222'
+UQ_MEAN_COLOR = 'tab:orange'
+UQ_BAND_COLOR = 'tab:orange'
+UQ_MISS_COLOR = 'tab:red'
+UQ_PERSIST_COLOR = 'gray'
+
+
+def _uq_arrays(predictions_dict: Dict[str, np.ndarray]):
+    """
+    Pull (mean, target, sigma, lower, upper) from a UQ predictions_dict.
+
+    Supports both Gaussian (``pred_std``) and interval (``pred_lower``/
+    ``pred_upper``) representations; returns ``None`` for absent pieces.
+    """
+    mean = predictions_dict.get('pred_mean', predictions_dict.get('pred_absolute'))
+    target = predictions_dict.get('target_absolute')
+    sigma = predictions_dict.get('pred_std')
+    lower = predictions_dict.get('pred_lower')
+    upper = predictions_dict.get('pred_upper')
+    return mean, target, sigma, lower, upper
+
+
+def _resolve_band(mean, sigma, lower, upper, n_sigma, recal_scale):
+    """Resolve a prediction band as (lo, hi) from std or explicit bounds."""
+    if lower is not None and upper is not None:
+        return lower, upper
+    if sigma is not None:
+        half = n_sigma * recal_scale * sigma
+        return mean - half, mean + half
+    return None, None
+
+
+def _uq_bands(predictions_dict, n_sigma=2.0, recal_scale=1.0):
+    """
+    Fully resolve (mean, target, lower, upper, sigma) arrays for a UQ dict.
+
+    Works for both the Gaussian (``pred_std``) and interval (``pred_lower``/
+    ``pred_upper``) cases. ``lower``/``upper`` are always returned when any
+    uncertainty is present; ``sigma`` is the half-width / n_sigma proxy when only
+    intervals are available. Returns ``None`` for mean/target if absent.
+    """
+    mean, target, sigma, lower, upper = _uq_arrays(predictions_dict)
+    if mean is None:
+        return None, None, None, None, None
+    lo, hi = _resolve_band(mean, sigma, lower, upper, n_sigma, recal_scale)
+    if sigma is None and lo is not None:
+        sigma = (hi - lo) / (2.0 * n_sigma)
+    return mean, target, lo, hi, sigma
+
+
+def _chain_series(arr3d, idx, n, k):
+    """Flatten ``arr3d[:n, :, idx]`` (shape (n, K)) into a continuous trace.
+
+    Returns the 1-D values; the caller pairs them with a time vector. Vectorised
+    replacement for the old nested ``for i / for k`` loops.
+    """
+    return np.asarray(arr3d[:n, :, idx]).reshape(-1)
+
+
+def _time_minutes(n, k, subsample_factor):
+    """Physical-time axis (minutes) for ``n`` chained windows of ``k`` steps."""
+    return (np.arange(n * k) * subsample_factor) / 60.0
+
+
+def _spearman(x, y):
+    """Spearman rank correlation without scipy (NaN-safe)."""
+    x = np.asarray(x, float); y = np.asarray(y, float)
+    m = np.isfinite(x) & np.isfinite(y)
+    if m.sum() < 3:
+        return float('nan')
+    rx = np.argsort(np.argsort(x[m])); ry = np.argsort(np.argsort(y[m]))
+    return float(np.corrcoef(rx, ry)[0, 1])
+
+
+def calibration_error(pred_mean, pred_std, target, levels=None, recal_scale=1.0):
+    """Expected calibration error = mean |empirical − nominal| over coverage levels."""
+    lv, emp = coverage_curve(pred_mean, pred_std, target,
+                             levels=levels, recal_scale=recal_scale)
+    return float(np.mean(np.abs(emp - lv)))
+
+
+def _group_columns(column_info):
+    """Return an ordered dict {group_name: [column names]} for federated heads.
+
+    Falls back to grouping ``output_cols`` by ``col_to_type`` when the federated
+    ``*_cols`` keys are absent (phases 1–4).
+    """
+    fed_keys = [('G_T', 'temp_cols'), ('G_V', 'flow_cols'), ('G_p', 'pressure_cols'),
+                ('G_Vs', 'flow_sec_cols'), ('G_ps', 'pressure_sec_cols'),
+                ('G_W', 'power_cols')]
+    out = {}
+    if any(k in column_info for _, k in fed_keys):
+        for name, key in fed_keys:
+            cols = list(column_info.get(key, []))
+            if cols:
+                out[name] = cols
+        return out
+    # Non-federated: group by output type
+    cols = column_info.get('dynamic_cols', column_info.get('output_cols', []))
+    col_to_type = column_info.get('col_to_type', {})
+    for c in cols:
+        out.setdefault(col_to_type.get(c, 'all'), []).append(c)
+    return out
+
+
+def _draw_band_panel(ax, t_min, y_true, y_pred, y_lo, y_hi, n_sigma,
+                     is_interval, persist=None, show_legend=False, title=None):
+    """Draw one actual/mean/±band panel with miss highlighting + annotations."""
+    inside = (y_true >= y_lo) & (y_true <= y_hi)
+    coverage = float(np.mean(inside)) if len(y_true) else float('nan')
+    rmse = float(np.sqrt(np.mean((y_true - y_pred) ** 2))) if len(y_true) else float('nan')
+    band_label = 'PI' if is_interval else f'±{n_sigma:g}σ'
+
+    ax.fill_between(t_min, y_lo, y_hi, color=UQ_BAND_COLOR, alpha=0.25,
+                    linewidth=0, label=f'{band_label} band')
+    if persist is not None:
+        ax.plot(t_min, persist, color=UQ_PERSIST_COLOR, linestyle=':',
+                linewidth=0.8, alpha=0.6, label='Persistence')
+    ax.plot(t_min, y_true, color=UQ_ACTUAL_COLOR, linewidth=1.0, alpha=0.9, label='Actual')
+    ax.plot(t_min, y_pred, color=UQ_MEAN_COLOR, linewidth=1.1, alpha=0.95, label='Mean')
+    miss = ~inside
+    if miss.any():
+        ax.scatter(t_min[miss], y_true[miss], s=9, color=UQ_MISS_COLOR, zorder=5,
+                   label='Outside band')
+    ax.text(0.02, 0.97, f'cov={coverage:.2f}\nRMSE={rmse:.3g}',
+            transform=ax.transAxes, va='top', ha='left', fontsize=7,
+            bbox=dict(boxstyle='round', fc='white', alpha=0.7, lw=0))
+    if title:
+        ax.set_title(title, fontsize=9)
+    ax.grid(True, alpha=0.3)
+    if show_legend:
+        ax.legend(fontsize=7, loc='upper right', framealpha=0.85)
+    return coverage
+
+
+def plot_prediction_with_uncertainty(
+    predictions_dict: Dict[str, np.ndarray],
+    dynamic_cols: List[str],
+    columns: Optional[List[str]] = None,
+    n_sigma: float = 2.0,
+    recal_scale: float = 1.0,
+    n_samples_show: int = 150,
+    prediction_steps: int = 1,
+    config: Optional[Any] = None,
+    show_persistence: bool = True,
+    title: Optional[str] = None,
+    figsize_per_plot: Tuple[int, int] = (7, 3),
+    save_path: Optional[PathLike] = None,
+) -> plt.Figure:
+    """
+    Plot predictive mean ± band against the target for selected output columns.
+
+    Bands are ``±n_sigma·σ`` (MC dropout, scaled by ``recal_scale``) or the explicit
+    ``[pred_lower, pred_upper]`` interval (PI3NN). Windows are chained on a
+    physical-time axis (minutes, via ``config.subsample_factor``); points falling
+    outside the band are highlighted in red.
+    """
+    mean, target, lo_arr, hi_arr, _ = _uq_bands(predictions_dict, n_sigma, recal_scale)
+    if mean is None or target is None or lo_arr is None:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'Need pred mean/target + uncertainty in predictions_dict',
+                ha='center', va='center')
+        return fig
+
+    if columns is None:
+        columns = dynamic_cols[:4]
+    columns = [c for c in columns if c in dynamic_cols]
+    if not columns:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'No requested columns found in dynamic_cols', ha='center')
+        return fig
+
+    is_interval = predictions_dict.get('pred_lower') is not None
+    K = mean.shape[1]  # actual horizon (prediction_steps kept for back-compat only)
+    N = min(n_samples_show, mean.shape[0])
+    dt = _subsample(config)
+    t_min = _time_minutes(N, K, dt)
+    last = predictions_dict.get('last_dynamic', predictions_dict.get('last_output'))
+
+    n = len(columns)
+    ncols = min(2, n)
+    nrows = (n + ncols - 1) // ncols
+    fig, axes = plt.subplots(
+        nrows, ncols,
+        figsize=(figsize_per_plot[0] * ncols, figsize_per_plot[1] * nrows),
+        squeeze=False)
+    axes = axes.flatten()
+
+    for ax_idx, col in enumerate(columns):
+        ax = axes[ax_idx]
+        idx = dynamic_cols.index(col)
+        y_true = _chain_series(target, idx, N, K)
+        y_pred = _chain_series(mean, idx, N, K)
+        y_lo = _chain_series(lo_arr, idx, N, K)
+        y_hi = _chain_series(hi_arr, idx, N, K)
+        persist = None
+        if show_persistence and last is not None and last.ndim == 2:
+            persist = np.repeat(last[:N, idx], K)
+        _draw_band_panel(ax, t_min, y_true, y_pred, y_lo, y_hi, n_sigma,
+                         is_interval, persist=persist, show_legend=(ax_idx == 0),
+                         title=col)
+        ax.set_xlabel('Time (min)', fontsize=8)
+        ax.tick_params(labelsize=7)
+
+    for j in range(len(columns), len(axes)):
+        axes[j].set_visible(False)
+
+    plt.suptitle(title or 'Predictions with Uncertainty', fontsize=13)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+def coverage_curve(
+    pred_mean: np.ndarray,
+    pred_std: np.ndarray,
+    target: np.ndarray,
+    levels: Optional[np.ndarray] = None,
+    recal_scale: float = 1.0,
+    eps: float = 1e-12,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Empirical central coverage at a sweep of nominal levels for a Gaussian
+    predictive distribution. Returns ``(nominal_levels, empirical_coverage)``.
+    """
+    from statistics import NormalDist
+    if levels is None:
+        levels = np.linspace(0.05, 0.99, 20)
+    sigma = pred_std.flatten() * recal_scale + eps
+    absz = np.abs((target.flatten() - pred_mean.flatten()) / sigma)
+    nd = NormalDist()
+    emp = np.array([np.mean(absz <= nd.inv_cdf(0.5 + lv / 2.0)) for lv in levels])
+    return np.asarray(levels), emp
+
+
+def _reliability_axes(ax, mean, sigma, target, recal_scale, nominal=0.95):
+    """Draw a reliability curve (raw + recalibrated) with shaded ECE gap."""
+    ax.plot([0, 1], [0, 1], 'k--', alpha=0.6, label='Ideal')
+    lv, emp = coverage_curve(mean, sigma, target, recal_scale=1.0)
+    ax.fill_between(lv, emp, lv, color='tab:red', alpha=0.12)
+    ece = float(np.mean(np.abs(emp - lv)))
+    ax.plot(lv, emp, 'o-', color='tab:red', markersize=4,
+            label=f'Raw (ECE={ece:.3f})')
+    if abs(recal_scale - 1.0) > 1e-6:
+        lv2, emp2 = coverage_curve(mean, sigma, target, recal_scale=recal_scale)
+        ece2 = float(np.mean(np.abs(emp2 - lv2)))
+        ax.plot(lv2, emp2, 's-', color='tab:green', markersize=4,
+                label=f'Recal ×{recal_scale:.2f} (ECE={ece2:.3f})')
+    ax.axvline(nominal, color='gray', ls=':', alpha=0.5)
+    ax.set_xlabel('Nominal coverage'); ax.set_ylabel('Empirical coverage')
+    ax.set_title('Reliability')
+    ax.set_xlim(0, 1); ax.set_ylim(0, 1)
+    ax.legend(fontsize=8, loc='upper left'); ax.grid(True, alpha=0.3)
+
+
+def _sharpness_axes(ax, widths):
+    """Histogram of interval widths (sharpness): narrower = sharper."""
+    w = widths[np.isfinite(widths)]
+    if len(w) == 0:
+        ax.set_visible(False); return
+    ax.hist(w, bins=40, color='tab:purple', alpha=0.8, edgecolor='black', linewidth=0.3)
+    med = float(np.median(w))
+    ax.axvline(med, color='red', ls='--', linewidth=1.2, label=f'median={med:.3g}')
+    ax.set_xlabel('Interval width (physical units)'); ax.set_ylabel('Count')
+    ax.set_title('Sharpness (interval width)')
+    ax.legend(fontsize=8); ax.grid(True, alpha=0.3, axis='y')
+
+
+def plot_reliability_diagram(
+    predictions_dict: Dict[str, np.ndarray],
+    recal_scale: float = 1.0,
+    nominal: float = 0.95,
+    figsize: Tuple[int, int] = (12, 5),
+    save_path: Optional[PathLike] = None,
+) -> plt.Figure:
+    """
+    Calibration + sharpness: reliability diagram (with shaded ECE gap) next to a
+    histogram of interval widths.
+
+    The reliability curve below the diagonal ⇒ over-confident (too narrow); above
+    ⇒ under-confident. The recalibrated curve is overlaid when ``recal_scale≠1``.
+    Works for Gaussian (``pred_std``) and interval (``pred_lower/upper``) UQ.
+    """
+    mean, target, lo, hi, sigma = _uq_bands(predictions_dict, n_sigma=2.0,
+                                            recal_scale=recal_scale)
+    fig, axes = plt.subplots(1, 2, figsize=figsize)
+    if sigma is None or mean is None or target is None:
+        axes[0].text(0.5, 0.5, 'Reliability needs mean/target + uncertainty',
+                     ha='center', va='center')
+        axes[1].set_visible(False)
+        return fig
+
+    _reliability_axes(axes[0], mean, sigma, target, recal_scale, nominal)
+    widths = (hi - lo).reshape(-1) * recal_scale if lo is not None \
+        else (2 * 1.96 * sigma * recal_scale).reshape(-1)
+    _sharpness_axes(axes[1], widths)
+
+    plt.suptitle('Calibration & Sharpness', fontsize=13)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+def _spans_decades(v, n=2):
+    """True if positive values of ``v`` span more than ``n`` orders of magnitude."""
+    p = v[np.isfinite(v) & (v > 0)]
+    return len(p) > 0 and (p.max() / p.min()) > 10 ** n
+
+
+def plot_uncertainty_vs_error(
+    metrics_df: pd.DataFrame,
+    color_by: Optional[str] = None,
+    density: bool = False,
+    figsize: Tuple[int, int] = (8, 6),
+    save_path: Optional[PathLike] = None,
+) -> plt.Figure:
+    """
+    Per-output predictive σ vs RMSE. A trustworthy UQ shows a positive trend —
+    outputs the model is wrong about should be flagged as uncertain.
+
+    Auto log–log when values span >2 decades (T/V/p/W differ wildly); coloured by
+    group; a binned-median trend line and Spearman ρ summarise the relationship.
+    Set ``density=True`` for a hexbin instead of a coloured scatter (huge N).
+    """
+    fig, ax = plt.subplots(figsize=figsize)
+    if 'Mean_Sigma' not in metrics_df.columns or 'RMSE' not in metrics_df.columns:
+        ax.text(0.5, 0.5, "Need 'Mean_Sigma' and 'RMSE' columns",
+                ha='center', va='center')
+        return fig
+
+    x = metrics_df['RMSE'].values.astype(float)
+    y = metrics_df['Mean_Sigma'].values.astype(float)
+    logscale = _spans_decades(x) or _spans_decades(y)
+
+    color_col = color_by if (color_by and color_by in metrics_df.columns) else None
+    if color_col is None:
+        for c in ('Group', 'Category', 'Output_Type', 'Type'):
+            if c in metrics_df.columns:
+                color_col = c
+                break
+
+    if density or color_col is None:
+        m = np.isfinite(x) & np.isfinite(y)
+        if logscale:
+            m &= (x > 0) & (y > 0)
+        hb = ax.hexbin(x[m], y[m], gridsize=40, cmap='viridis', mincnt=1,
+                       xscale='log' if logscale else 'linear',
+                       yscale='log' if logscale else 'linear')
+        fig.colorbar(hb, ax=ax, label='count')
+    else:
+        palette = {'Group': GROUP_COLORS, 'Category': CATEGORY_COLORS,
+                   'Domain': DOMAIN_COLORS}.get(color_col, {})
+        for key, sub in metrics_df.groupby(color_col):
+            ax.scatter(sub['RMSE'], sub['Mean_Sigma'], s=12, alpha=0.5,
+                       label=str(key), color=palette.get(key, None),
+                       edgecolors='none')
+        ax.legend(fontsize=8, title=color_col, framealpha=0.85, markerscale=1.5)
+
+    # y = x guide + binned-median trend
+    pos = np.isfinite(x) & np.isfinite(y) & ((x > 0) & (y > 0) if logscale else True)
+    if pos.sum() > 1:
+        lim_lo = min(np.min(x[pos]), np.min(y[pos]))
+        lim_hi = max(np.max(x[pos]), np.max(y[pos]))
+        ax.plot([lim_lo, lim_hi], [lim_lo, lim_hi], 'k--', alpha=0.4, label='σ = RMSE')
+        xb = x[pos]; yb = y[pos]
+        edges = (np.geomspace(xb.min(), xb.max(), 11) if logscale
+                 else np.linspace(xb.min(), xb.max(), 11))
+        cx, cy = [], []
+        for a, b in zip(edges[:-1], edges[1:]):
+            sel = (xb >= a) & (xb < b)
+            if sel.sum() >= 3:
+                cx.append(np.sqrt(a * b) if logscale else 0.5 * (a + b))
+                cy.append(np.median(yb[sel]))
+        if cx:
+            ax.plot(cx, cy, '-', color='black', linewidth=2, alpha=0.85,
+                    label='binned median')
+
+    if logscale:
+        ax.set_xscale('log'); ax.set_yscale('log')
+    rho = _spearman(x, y)
+    ax.set_title(f'Predictive σ vs RMSE  (Spearman ρ={rho:.2f})', fontsize=13)
+    ax.set_xlabel('RMSE (physical units)', fontsize=12)
+    ax.set_ylabel('Mean predictive σ', fontsize=12)
+    ax.grid(True, alpha=0.3, which='both')
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+def _group_order(metrics_df, group_col):
+    if group_col == 'Group':
+        canonical = ['G_T', 'G_V', 'G_p', 'G_Vs', 'G_ps', 'G_W']
+        present = [g for g in canonical if g in metrics_df[group_col].unique()]
+        extras = [g for g in metrics_df[group_col].unique() if g not in canonical]
+        return present + extras
+    return list(metrics_df[group_col].unique())
+
+
+def plot_uncertainty_by_group(
+    metrics_df: pd.DataFrame,
+    nominal: float = 0.95,
+    figsize: Tuple[int, int] = (16, 5),
+    save_path: Optional[PathLike] = None,
+) -> plt.Figure:
+    """
+    Per-group coverage, normalized uncertainty, and sharpness.
+
+    - **Coverage**: PICP raw vs recalibrated with the nominal target line — which
+      subsystems are mis-calibrated.
+    - **σ / RMSE** (dimensionless, comparable across groups): ≈1 means the
+      predictive σ matches the actual error; ≫1 conservative, ≪1 over-confident.
+    - **MPIW**: mean interval width per group (physical units, within-group sharpness).
+    """
+    group_col = None
+    for c in ('Group', 'Category', 'Output_Type', 'Type'):
+        if c in metrics_df.columns:
+            group_col = c
+            break
+
+    fig, axes = plt.subplots(1, 3, figsize=figsize)
+    if group_col is None or 'Mean_Sigma' not in metrics_df.columns:
+        axes[0].text(0.5, 0.5, "Need a group column + 'Mean_Sigma'",
+                     ha='center', va='center')
+        for a in axes[1:]:
+            a.set_visible(False)
+        return fig
+
+    groups = _group_order(metrics_df, group_col)
+    colors = [GROUP_COLORS.get(g, 'steelblue') for g in groups]
+    x = np.arange(len(groups))
+    has_recal = 'PICP_95_recal' in metrics_df.columns
+
+    # Panel 0: PICP raw (+ recal)
+    ax = axes[0]
+    if 'PICP_95' in metrics_df.columns:
+        picp = [metrics_df[metrics_df[group_col] == g]['PICP_95'].mean() for g in groups]
+        w = 0.38 if has_recal else 0.6
+        ax.bar(x - (w/2 if has_recal else 0), picp, w, color=colors,
+               edgecolor='black', alpha=0.85, label='raw')
+        if has_recal:
+            picp_r = [metrics_df[metrics_df[group_col] == g]['PICP_95_recal'].mean()
+                      for g in groups]
+            ax.bar(x + w/2, picp_r, w, color=colors, edgecolor='black',
+                   alpha=0.5, hatch='//', label='recal')
+        ax.axhline(nominal, color='red', ls='--', alpha=0.7, label=f'nominal {nominal:.0%}')
+        ax.set_ylim(0, 1.05); ax.legend(fontsize=8)
+    ax.set_xticks(x); ax.set_xticklabels(groups, rotation=30, ha='right', fontsize=9)
+    ax.set_ylabel('PICP (coverage)'); ax.set_title('Coverage by group')
+    ax.grid(True, alpha=0.3, axis='y')
+
+    # Panel 1: normalized σ / RMSE (dimensionless)
+    ax = axes[1]
+    ratio = metrics_df['Mean_Sigma'] / (metrics_df['RMSE'] + 1e-9)
+    means, errs = [], []
+    for g in groups:
+        r = ratio[metrics_df[group_col] == g]
+        means.append(float(r.mean())); errs.append(float(r.std()))
+    ax.bar(x, means, yerr=errs, capsize=3, color=colors, edgecolor='black', alpha=0.85)
+    ax.axhline(1.0, color='red', ls='--', alpha=0.6, label='σ = RMSE')
+    ax.set_xticks(x); ax.set_xticklabels(groups, rotation=30, ha='right', fontsize=9)
+    ax.set_ylabel('σ / RMSE'); ax.set_title('Normalized uncertainty')
+    ax.legend(fontsize=8); ax.grid(True, alpha=0.3, axis='y')
+
+    # Panel 2: MPIW (physical units)
+    ax = axes[2]
+    if 'MPIW_95' in metrics_df.columns:
+        mpiw = [metrics_df[metrics_df[group_col] == g]['MPIW_95'].mean() for g in groups]
+        ax.bar(x, mpiw, color=colors, edgecolor='black', alpha=0.85)
+        ax.set_ylabel('MPIW (physical units)')
+    ax.set_xticks(x); ax.set_xticklabels(groups, rotation=30, ha='right', fontsize=9)
+    ax.set_title('Sharpness by group')
+    ax.grid(True, alpha=0.3, axis='y')
+
+    plt.suptitle('Uncertainty by Group', fontsize=13)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+# ───────────────────────────────────────────────────────────────────────
+# Uncertainty Time-Series (presentation-grade band plots)
+# ───────────────────────────────────────────────────────────────────────
+
+def _subsample(config):
+    if config is None:
+        return 30
+    return getattr(config, 'subsample_factor', getattr(config, 'SUBSAMPLE_FACTOR', 30))
+
+
+def plot_timeseries_with_uncertainty(
+    predictions_dict: Dict[str, np.ndarray],
+    dynamic_cols: List[str],
+    output_types: List[str],
+    output_patterns: Optional[Dict[str, str]] = None,
+    cdu_ids: Optional[List[int]] = None,
+    config: Optional[Any] = None,
+    n_sigma: float = 2.0,
+    recal_scale: float = 1.0,
+    zoom: bool = False,
+    n_samples_show: int = 200,
+    n_cdus: int = 4,
+    show_persistence: bool = True,
+    figsize_per: Tuple[int, int] = (6, 3),
+    save_path: Optional[PathLike] = None,
+    title: Optional[str] = None,
+) -> plt.Figure:
+    """
+    Prediction-vs-actual time-series **with uncertainty bands**, as a
+    ``output_type × CDU`` grid (mirrors :func:`plot_timeseries_chained`).
+
+    Each panel chains the windows on a physical-time axis and shades the ±band;
+    points outside the band are flagged. ``zoom=True`` applies the near-constant
+    ±3× y-zoom. Select CDUs via ``cdu_ids`` (or ``config.CDU_IDS`` / first ``n_cdus``).
+    """
+    mean, target, lo_arr, hi_arr, _ = _uq_bands(predictions_dict, n_sigma, recal_scale)
+    if mean is None or target is None or lo_arr is None:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'Need pred mean/target + uncertainty', ha='center', va='center')
+        return fig
+
+    cdu_ids = _resolve_cdu_ids(cdu_ids, config, n_cdus)
+    is_interval = predictions_dict.get('pred_lower') is not None
+    K = mean.shape[1]
+    N = min(n_samples_show, mean.shape[0])
+    t_min = _time_minutes(N, K, _subsample(config))
+    last = predictions_dict.get('last_dynamic', predictions_dict.get('last_output'))
+    n_types = len(output_types)
+
+    fig, axes = plt.subplots(
+        n_types, len(cdu_ids),
+        figsize=(figsize_per[0] * len(cdu_ids), figsize_per[1] * n_types),
+        squeeze=False)
+
+    for row, otype in enumerate(output_types):
+        pattern = output_patterns.get(otype, "") if output_patterns else ""
+        for col_idx, cdu_id in enumerate(cdu_ids):
+            ax = axes[row, col_idx]
+            col_name = pattern.format(cdu_id) if pattern and "{}" in pattern \
+                else f"{otype}_CDU{cdu_id}"
+            if col_name not in dynamic_cols:
+                ax.set_visible(False); continue
+            idx = dynamic_cols.index(col_name)
+            y_true = _chain_series(target, idx, N, K)
+            y_pred = _chain_series(mean, idx, N, K)
+            y_lo = _chain_series(lo_arr, idx, N, K)
+            y_hi = _chain_series(hi_arr, idx, N, K)
+            persist = (np.repeat(last[:N, idx], K)
+                       if show_persistence and last is not None and last.ndim == 2 else None)
+            _draw_band_panel(ax, t_min, y_true, y_pred, y_lo, y_hi, n_sigma,
+                             is_interval, persist=persist,
+                             show_legend=(row == 0 and col_idx == 0),
+                             title=f'{otype} · CDU {cdu_id}')
+            if zoom:
+                ymean = y_true.mean()
+                yr = max(y_true.max() - y_true.min(), 1e-4) * 3
+                ax.set_ylim(ymean - yr, ymean + yr)
+            if col_idx == 0:
+                ax.set_ylabel(otype.split('_')[0], fontsize=8)
+            if row == n_types - 1:
+                ax.set_xlabel('Time (min)', fontsize=8)
+            ax.tick_params(labelsize=7)
+
+    plt.suptitle(title or f'Predictions with Uncertainty ({N} windows)',
+                 fontsize=13, y=1.01)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+def plot_group_uncertainty_timeseries(
+    predictions_dict: Dict[str, np.ndarray],
+    column_info: Dict[str, Any],
+    groups: Optional[List[str]] = None,
+    config: Optional[Any] = None,
+    n_sigma: float = 2.0,
+    recal_scale: float = 1.0,
+    n_samples_show: int = 200,
+    figsize_per: Tuple[int, int] = (6, 3.2),
+    save_path: Optional[PathLike] = None,
+    title: Optional[str] = None,
+) -> plt.Figure:
+    """
+    Per-group **aggregated** uncertainty time-series: for each decoder-head group
+    (``G_T``, ``G_V``, …) the predicted/actual trajectories and band are averaged
+    across all of that group's columns (consistent units within a group) — a
+    subsystem-level view of model certainty over time.
+    """
+    mean, target, lo_arr, hi_arr, _ = _uq_bands(predictions_dict, n_sigma, recal_scale)
+    if mean is None or lo_arr is None:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'Need pred mean/target + uncertainty', ha='center', va='center')
+        return fig
+
+    gcols = _group_columns(column_info)
+    dynamic_cols = column_info.get('dynamic_cols', column_info.get('output_cols', []))
+    col_index = {c: i for i, c in enumerate(dynamic_cols)}
+    groups = [g for g in (groups or list(gcols)) if gcols.get(g)]
+    if not groups:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'No groups resolved from column_info', ha='center')
+        return fig
+
+    is_interval = predictions_dict.get('pred_lower') is not None
+    K = mean.shape[1]
+    N = min(n_samples_show, mean.shape[0])
+    t_min = _time_minutes(N, K, _subsample(config))
+
+    ncols = min(3, len(groups))
+    nrows = (len(groups) + ncols - 1) // ncols
+    fig, axes = plt.subplots(nrows, ncols,
+                             figsize=(figsize_per[0] * ncols, figsize_per[1] * nrows),
+                             squeeze=False)
+    axes = axes.flatten()
+
+    for gi, g in enumerate(groups):
+        ax = axes[gi]
+        idxs = [col_index[c] for c in gcols[g] if c in col_index]
+        if not idxs:
+            ax.set_visible(False); continue
+        y_true = target[:N, :, idxs].mean(axis=2).reshape(-1)
+        y_pred = mean[:N, :, idxs].mean(axis=2).reshape(-1)
+        y_lo = lo_arr[:N, :, idxs].mean(axis=2).reshape(-1)
+        y_hi = hi_arr[:N, :, idxs].mean(axis=2).reshape(-1)
+        _draw_band_panel(ax, t_min, y_true, y_pred, y_lo, y_hi, n_sigma,
+                         is_interval, show_legend=(gi == 0),
+                         title=f'{GROUP_LABELS.get(g, g)}  ({len(idxs)} outputs)')
+        ax.set_xlabel('Time (min)', fontsize=8)
+        ax.tick_params(labelsize=7)
+
+    for j in range(len(groups), len(axes)):
+        axes[j].set_visible(False)
+
+    plt.suptitle(title or 'Per-Group Aggregated Uncertainty', fontsize=13, y=1.01)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+def plot_cdu_uncertainty_timeseries(
+    predictions_dict: Dict[str, np.ndarray],
+    column_info: Dict[str, Any],
+    cdu_ids: Optional[List[int]] = None,
+    config: Optional[Any] = None,
+    n_sigma: float = 2.0,
+    recal_scale: float = 1.0,
+    n_samples_show: int = 200,
+    n_cdus: int = 4,
+    figsize_per: Tuple[int, int] = (6, 3.2),
+    save_path: Optional[PathLike] = None,
+    title: Optional[str] = None,
+) -> plt.Figure:
+    """
+    Per-CDU **aggregated** uncertainty time-series for selectable CDUs.
+
+    Each CDU's outputs are z-scored by their own target mean/std (so mixed units —
+    °C/GPM/psig/kW — combine) and averaged into a single normalized "certainty"
+    trace with band. One panel per CDU.
+    """
+    mean, target, lo_arr, hi_arr, _ = _uq_bands(predictions_dict, n_sigma, recal_scale)
+    if mean is None or lo_arr is None:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'Need pred mean/target + uncertainty', ha='center', va='center')
+        return fig
+
+    dynamic_cols = column_info.get('dynamic_cols', column_info.get('output_cols', []))
+    col_to_cdu = column_info.get('col_to_cdu', {})
+    cdu_ids = _resolve_cdu_ids(cdu_ids, config, n_cdus)
+    is_interval = predictions_dict.get('pred_lower') is not None
+    K = mean.shape[1]
+    N = min(n_samples_show, mean.shape[0])
+    t_min = _time_minutes(N, K, _subsample(config))
+
+    ncols = min(3, len(cdu_ids))
+    nrows = (len(cdu_ids) + ncols - 1) // ncols
+    fig, axes = plt.subplots(nrows, ncols,
+                             figsize=(figsize_per[0] * ncols, figsize_per[1] * nrows),
+                             squeeze=False)
+    axes = axes.flatten()
+
+    for ci, cdu in enumerate(cdu_ids):
+        ax = axes[ci]
+        idxs = [i for i, c in enumerate(dynamic_cols) if col_to_cdu.get(c) == cdu]
+        if not idxs:
+            ax.set_visible(False); continue
+        # z-score each output by its own target stats, then average across outputs
+        tn, pn, ln, hn = [], [], [], []
+        for idx in idxs:
+            tcol = target[:N, :, idx]
+            mu, sd = float(tcol.mean()), float(tcol.std()) + 1e-9
+            tn.append((tcol - mu) / sd)
+            pn.append((mean[:N, :, idx] - mu) / sd)
+            ln.append((lo_arr[:N, :, idx] - mu) / sd)
+            hn.append((hi_arr[:N, :, idx] - mu) / sd)
+        y_true = np.mean(tn, axis=0).reshape(-1)
+        y_pred = np.mean(pn, axis=0).reshape(-1)
+        y_lo = np.mean(ln, axis=0).reshape(-1)
+        y_hi = np.mean(hn, axis=0).reshape(-1)
+        _draw_band_panel(ax, t_min, y_true, y_pred, y_lo, y_hi, n_sigma,
+                         is_interval, show_legend=(ci == 0),
+                         title=f'CDU {cdu}  ({len(idxs)} outputs, normalized)')
+        ax.set_ylabel('normalized (z)', fontsize=8)
+        ax.set_xlabel('Time (min)', fontsize=8)
+        ax.tick_params(labelsize=7)
+
+    for j in range(len(cdu_ids), len(axes)):
+        axes[j].set_visible(False)
+
+    plt.suptitle(title or 'Per-CDU Aggregated Uncertainty (normalized)',
+                 fontsize=13, y=1.01)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+# Standard 11-output-per-CDU layout (mirrors
+# fmu2ml.visualization.plotters.output_plots.StandardInputOutputVisualizer.plot_outputs):
+# column 0 = temperatures, column 1 = pressures, column 2 = flows + pump power.
+STANDARD_IO_LAYOUT = [
+    (0, 0, 'T_prim_s_C', 'Primary Supply Temp [°C]'),
+    (1, 0, 'T_prim_r_C', 'Primary Return Temp [°C]'),
+    (2, 0, 'T_sec_s_C', 'Secondary Supply Temp [°C]'),
+    (3, 0, 'T_sec_r_C', 'Secondary Return Temp [°C]'),
+    (0, 1, 'p_prim_s_psig', 'Primary Supply Pressure [psig]'),
+    (1, 1, 'p_prim_r_psig', 'Primary Return Pressure [psig]'),
+    (2, 1, 'p_sec_s_psig', 'Secondary Supply Pressure [psig]'),
+    (3, 1, 'p_sec_r_psig', 'Secondary Return Pressure [psig]'),
+    (0, 2, 'V_flow_prim_GPM', 'Primary Flow Rate [GPM]'),
+    (1, 2, 'V_flow_sec_GPM', 'Secondary Flow Rate [GPM]'),
+    (2, 2, 'W_flow_CDUP_kW', 'CDUP Power [kW]'),
+]
+
+# Unit suffixes appended to FMU column names; stripped when matching a layout
+# entry against ``column_info['col_to_type']``. The ``col_to_type`` map stores the
+# bare output-pattern *keys* (e.g. ``T_prim_s``, ``p_prim_s``, ``V_flow_prim``,
+# ``W_flow``) while ``STANDARD_IO_LAYOUT`` carries the unit-qualified variable
+# names (``T_prim_s_C``, ``p_prim_s_psig`` …). Normalising both ends lets the
+# lookup succeed regardless of which naming convention a phase's column_info uses.
+_IO_UNIT_SUFFIXES = ('_C', '_psig', '_GPM', '_kW')
+
+# Normalized-key → axis label, derived from STANDARD_IO_LAYOUT. Lets callers pass
+# a bare/qualified output name to plot_cdu_output_uncertainty and still get a
+# descriptive, unit-annotated y-axis label.
+_IO_LABELS = {}
+
+
+def _norm_io_key(name: Optional[str]) -> Optional[str]:
+    """Strip a trailing unit suffix so layout vars and ``col_to_type`` values match.
+
+    ``W_flow_CDUP_kW`` → ``W_flow_CDUP`` and ``W_flow`` stays ``W_flow``; the power
+    head only ever stores one of the two, so we also collapse the ``_CDUP``
+    qualifier to make ``W_flow_CDUP`` and ``W_flow`` equivalent.
+    """
+    if name is None:
+        return None
+    s = str(name)
+    for suf in _IO_UNIT_SUFFIXES:
+        if s.endswith(suf):
+            s = s[: -len(suf)]
+            break
+    if s.endswith('_CDUP'):
+        s = s[: -len('_CDUP')]
+    return s
+
+
+_IO_LABELS.update({_norm_io_key(v): lbl for _, _, v, lbl in STANDARD_IO_LAYOUT})
+
+
+def plot_cdu_io_uncertainty(
+    predictions_dict: Dict[str, np.ndarray],
+    column_info: Dict[str, Any],
+    cdu_ids: Optional[List[int]] = None,
+    config: Optional[Any] = None,
+    n_sigma: float = 2.0,
+    recal_scale: float = 1.0,
+    n_samples_show: int = 200,
+    n_cdus: int = 3,
+    layout: Optional[List[Tuple[int, int, str, str]]] = None,
+    show_persistence: bool = True,
+    figsize: Tuple[int, int] = (18, 14),
+    save_dir: Optional[PathLike] = None,
+) -> Dict[int, plt.Figure]:
+    """
+    One **StandardInputOutput-style figure per selected CDU**: the 11 output
+    variables as separate panels (temperatures | pressures | flows+power), each
+    showing actual + predicted mean + uncertainty band over physical time.
+
+    Mirrors ``StandardInputOutputVisualizer.plot_outputs`` but for surrogate
+    predictions with UQ. Columns are resolved via ``column_info['col_to_cdu']`` /
+    ``['col_to_type']`` so it works regardless of the system's column naming.
+
+    Returns ``{cdu_id: Figure}``; if ``save_dir`` is given, writes
+    ``cdu_<id>_io_uncertainty.png`` for each.
+    """
+    mean, target, lo_arr, hi_arr, _ = _uq_bands(predictions_dict, n_sigma, recal_scale)
+    if mean is None or target is None or lo_arr is None:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'Need pred mean/target + uncertainty', ha='center', va='center')
+        return {-1: fig}
+
+    dynamic_cols = column_info.get('dynamic_cols', column_info.get('output_cols', []))
+    col_to_cdu = column_info.get('col_to_cdu', {})
+    col_to_type = column_info.get('col_to_type', {})
+    # (cdu, normalized output_type) -> column index. Keys are normalised so a
+    # layout entry like 'T_prim_s_C' matches a col_to_type value of 'T_prim_s'.
+    idx_of = {(col_to_cdu.get(c), _norm_io_key(col_to_type.get(c))): i
+              for i, c in enumerate(dynamic_cols)}
+
+    cdu_ids = _resolve_cdu_ids(cdu_ids, config, n_cdus)
+    is_interval = predictions_dict.get('pred_lower') is not None
+    K = mean.shape[1]
+    N = min(n_samples_show, mean.shape[0])
+    t_min = _time_minutes(N, K, _subsample(config))
+    last = predictions_dict.get('last_dynamic', predictions_dict.get('last_output'))
+    layout = layout or STANDARD_IO_LAYOUT
+    bottom = {(3, 0), (3, 1), (2, 2)}  # panels that get an x-axis label
+
+    figures: Dict[int, plt.Figure] = {}
+    for cdu in cdu_ids:
+        fig = plt.figure(figsize=figsize)
+        gs = fig.add_gridspec(4, 3, hspace=0.38, wspace=0.26)
+        first = True
+        for row, col, var, ylabel in layout:
+            ax = fig.add_subplot(gs[row, col])
+            idx = idx_of.get((cdu, _norm_io_key(var)))
+            if idx is None:
+                ax.text(0.5, 0.5, f'{var}\n(not available)', ha='center', va='center',
+                        fontsize=8, color='gray')
+                ax.set_xticks([]); ax.set_yticks([])
+                continue
+            persist = (np.repeat(last[:N, idx], K)
+                       if show_persistence and last is not None and last.ndim == 2 else None)
+            _draw_band_panel(ax, t_min,
+                             _chain_series(target, idx, N, K),
+                             _chain_series(mean, idx, N, K),
+                             _chain_series(lo_arr, idx, N, K),
+                             _chain_series(hi_arr, idx, N, K),
+                             n_sigma, is_interval, persist=persist,
+                             show_legend=first, title=ylabel.split('[')[0].strip())
+            first = False
+            ax.set_ylabel(ylabel, fontsize=9)
+            if (row, col) in bottom:
+                ax.set_xlabel('Time (min)', fontsize=9)
+            ax.tick_params(labelsize=7)
+
+        band = 'PI' if is_interval else f'±{n_sigma:g}σ'
+        fig.suptitle(f'CDU {cdu} — Predicted Outputs with Uncertainty ({band})',
+                     fontsize=15, y=0.995)
+        if save_dir is not None:
+            save_figure(fig, Path(save_dir) / f'cdu_{cdu}_io_uncertainty.png')
+        figures[cdu] = fig
+
+    return figures
+
+
+def plot_cdu_output_uncertainty(
+    predictions_dict: Dict[str, np.ndarray],
+    column_info: Dict[str, Any],
+    cdu_ids: Optional[List[int]] = None,
+    outputs: Optional[List[str]] = None,
+    config: Optional[Any] = None,
+    n_sigma: float = 2.0,
+    recal_scale: float = 1.0,
+    n_samples_show: int = 200,
+    n_cdus: int = 3,
+    show_persistence: bool = True,
+    figsize: Tuple[int, int] = (9, 4),
+    save_dir: Optional[PathLike] = None,
+) -> Dict[Tuple[int, str], plt.Figure]:
+    """
+    One **standalone figure per (CDU, output)** — the fine-grained companion to
+    :func:`plot_cdu_io_uncertainty`, which packs all 11 outputs into a single
+    grid. Here every selected CDU × output gets its own full-size plot showing
+    actual + predicted mean + uncertainty band (+ optional persistence baseline)
+    over physical time, with per-panel coverage and RMSE annotations.
+
+    Parameters
+    ----------
+    cdu_ids
+        CDUs to plot (resolved via ``config`` / default when ``None``).
+    outputs
+        Output variable names to plot, e.g. ``['T_prim_s_C', 'W_flow_CDUP_kW']``.
+        Matching is suffix-insensitive, so both ``W_flow`` and ``W_flow_CDUP_kW``
+        resolve to the same column. Defaults to all 11 standard outputs.
+    save_dir
+        When given, writes ``cdu_<id>_<output>_uncertainty.png`` per figure.
+
+    Returns
+    -------
+    Dict[(cdu_id, output_name), Figure]
+    """
+    mean, target, lo_arr, hi_arr, _ = _uq_bands(predictions_dict, n_sigma, recal_scale)
+    if mean is None or target is None or lo_arr is None:
+        fig, ax = plt.subplots()
+        ax.text(0.5, 0.5, 'Need pred mean/target + uncertainty', ha='center', va='center')
+        return {(-1, ''): fig}
+
+    dynamic_cols = column_info.get('dynamic_cols', column_info.get('output_cols', []))
+    col_to_cdu = column_info.get('col_to_cdu', {})
+    col_to_type = column_info.get('col_to_type', {})
+    idx_of = {(col_to_cdu.get(c), _norm_io_key(col_to_type.get(c))): i
+              for i, c in enumerate(dynamic_cols)}
+
+    # (var, ylabel) pairs; default to the 11-output standard layout order.
+    var_labels = ([(v, lbl) for _, _, v, lbl in STANDARD_IO_LAYOUT]
+                  if outputs is None else
+                  [(v, _IO_LABELS.get(_norm_io_key(v), v)) for v in outputs])
+
+    cdu_ids = _resolve_cdu_ids(cdu_ids, config, n_cdus)
+    is_interval = predictions_dict.get('pred_lower') is not None
+    K = mean.shape[1]
+    N = min(n_samples_show, mean.shape[0])
+    t_min = _time_minutes(N, K, _subsample(config))
+    last = predictions_dict.get('last_dynamic', predictions_dict.get('last_output'))
+    band = 'PI' if is_interval else f'±{n_sigma:g}σ'
+
+    figures: Dict[Tuple[int, str], plt.Figure] = {}
+    for cdu in cdu_ids:
+        for var, ylabel in var_labels:
+            idx = idx_of.get((cdu, _norm_io_key(var)))
+            if idx is None:
+                continue  # output not present for this CDU; skip silently
+            fig, ax = plt.subplots(figsize=figsize)
+            persist = (np.repeat(last[:N, idx], K)
+                       if show_persistence and last is not None and last.ndim == 2 else None)
+            _draw_band_panel(ax, t_min,
+                             _chain_series(target, idx, N, K),
+                             _chain_series(mean, idx, N, K),
+                             _chain_series(lo_arr, idx, N, K),
+                             _chain_series(hi_arr, idx, N, K),
+                             n_sigma, is_interval, persist=persist,
+                             show_legend=True, title=None)
+            ax.set_ylabel(ylabel, fontsize=10)
+            ax.set_xlabel('Time (min)', fontsize=10)
+            ax.set_title(f'CDU {cdu} — {ylabel.split("[")[0].strip()} ({band})',
+                         fontsize=12)
+            fig.tight_layout()
+            if save_dir is not None:
+                save_figure(fig, Path(save_dir) / f'cdu_{cdu}_{var}_uncertainty.png')
+            figures[(cdu, var)] = fig
+
+    return figures
+
+
+# ───────────────────────────────────────────────────────────────────────
+# UQ diagnostics, dashboard, and cross-phase comparison
+# ───────────────────────────────────────────────────────────────────────
+
+def plot_worst_calibrated(
+    metrics_df: pd.DataFrame,
+    n: int = 15,
+    nominal: float = 0.95,
+    by: str = 'calib',
+    figsize: Tuple[int, int] = (10, 6),
+    save_path: Optional[PathLike] = None,
+) -> plt.Figure:
+    """
+    Horizontal bar of the worst-calibrated outputs: largest ``|PICP − nominal|``
+    (``by='calib'``) or largest predictive σ (``by='sigma'``). Names the outputs so
+    a long tail (e.g. specific secondary-loop CDUs) is actionable.
+    """
+    fig, ax = plt.subplots(figsize=figsize)
+    name_col = 'Output' if 'Output' in metrics_df.columns else None
+    if by == 'sigma' and 'Mean_Sigma' in metrics_df.columns:
+        score = metrics_df['Mean_Sigma']; xlabel = 'Mean predictive σ'
+    elif 'PICP_95' in metrics_df.columns:
+        score = (metrics_df['PICP_95'] - nominal).abs(); xlabel = f'|PICP − {nominal:.0%}|'
+    else:
+        ax.text(0.5, 0.5, "Need 'PICP_95' or 'Mean_Sigma'", ha='center', va='center')
+        return fig
+
+    df = metrics_df.assign(_score=score).nlargest(n, '_score').iloc[::-1]
+    labels = df[name_col].astype(str).values if name_col else df.index.astype(str).values
+    group_col = next((c for c in ('Group', 'Category', 'Output_Type', 'Type')
+                      if c in df.columns), None)
+    colors = ([GROUP_COLORS.get(g, 'steelblue') for g in df[group_col]]
+              if group_col else 'indianred')
+    y = np.arange(len(df))
+    ax.barh(y, df['_score'].values, color=colors, edgecolor='black', alpha=0.85)
+    ax.set_yticks(y); ax.set_yticklabels(labels, fontsize=7)
+    ax.set_xlabel(xlabel, fontsize=11)
+    ax.set_title(f'Worst-calibrated outputs (top {len(df)})', fontsize=12)
+    ax.grid(True, alpha=0.3, axis='x')
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+def plot_uncertainty_dashboard(
+    results: Any,
+    column_info: Optional[Dict[str, Any]] = None,
+    config: Optional[Any] = None,
+    columns: Optional[List[str]] = None,
+    figsize: Tuple[int, int] = (20, 11),
+    save_path: Optional[PathLike] = None,
+) -> plt.Figure:
+    """
+    Single combined UQ dashboard for one ``UQResults`` (MC dropout or PI3NN).
+
+    2×3 grid: reliability+ECE, sharpness histogram, σ-vs-error, coverage-by-group,
+    a representative prediction band, and the worst-calibrated bar. One figure to
+    scan/save per phase/method.
+    """
+    metrics_df = results.metrics_df
+    pred = results.predictions_dict
+    recal = getattr(results, 'recal_scale', 1.0)
+    nominal = getattr(results, 'nominal_coverage', 0.95)
+    method = getattr(results, 'method', 'uq')
+    phase = getattr(results, 'phase', '?')
+
+    mean, target, lo, hi, sigma = _uq_bands(pred, n_sigma=2.0, recal_scale=recal)
+    fig, axes = plt.subplots(2, 3, figsize=figsize)
+
+    # (0,0) reliability  (0,1) sharpness
+    if sigma is not None:
+        _reliability_axes(axes[0, 0], mean, sigma, target, recal, nominal)
+        widths = ((hi - lo).reshape(-1) * recal if lo is not None
+                  else (2 * 1.96 * sigma * recal).reshape(-1))
+        _sharpness_axes(axes[0, 1], widths)
+    else:
+        axes[0, 0].set_visible(False); axes[0, 1].set_visible(False)
+
+    # (0,2) sigma vs error (colored by group, log if wide)
+    ax = axes[0, 2]
+    if {'Mean_Sigma', 'RMSE'}.issubset(metrics_df.columns):
+        gcol = next((c for c in ('Group', 'Category', 'Output_Type', 'Type')
+                     if c in metrics_df.columns), None)
+        logsc = _spans_decades(metrics_df['RMSE'].values) or \
+            _spans_decades(metrics_df['Mean_Sigma'].values)
+        if gcol:
+            pal = {'Group': GROUP_COLORS, 'Category': CATEGORY_COLORS}.get(gcol, {})
+            for key, sub in metrics_df.groupby(gcol):
+                ax.scatter(sub['RMSE'], sub['Mean_Sigma'], s=10, alpha=0.5,
+                           color=pal.get(key, None), edgecolors='none', label=str(key))
+            ax.legend(fontsize=7, title=gcol)
+        else:
+            ax.scatter(metrics_df['RMSE'], metrics_df['Mean_Sigma'], s=10, alpha=0.5)
+        if logsc:
+            ax.set_xscale('log'); ax.set_yscale('log')
+        ax.set_xlabel('RMSE'); ax.set_ylabel('Mean σ')
+        ax.set_title(f'σ vs RMSE (ρ={_spearman(metrics_df["RMSE"], metrics_df["Mean_Sigma"]):.2f})')
+        ax.grid(True, alpha=0.3, which='both')
+    else:
+        ax.set_visible(False)
+
+    # (1,0) coverage by group
+    ax = axes[1, 0]
+    gcol = next((c for c in ('Group', 'Category', 'Output_Type', 'Type')
+                 if c in metrics_df.columns), None)
+    if gcol and 'PICP_95' in metrics_df.columns:
+        groups = _group_order(metrics_df, gcol)
+        picp = [metrics_df[metrics_df[gcol] == g]['PICP_95'].mean() for g in groups]
+        ax.bar(np.arange(len(groups)), picp,
+               color=[GROUP_COLORS.get(g, 'steelblue') for g in groups],
+               edgecolor='black', alpha=0.85)
+        ax.axhline(nominal, color='red', ls='--', alpha=0.7)
+        ax.set_xticks(np.arange(len(groups)))
+        ax.set_xticklabels(groups, rotation=30, ha='right', fontsize=8)
+        ax.set_ylim(0, 1.05); ax.set_ylabel('PICP'); ax.set_title('Coverage by group')
+        ax.grid(True, alpha=0.3, axis='y')
+    else:
+        ax.set_visible(False)
+
+    # (1,1) representative prediction band
+    ax = axes[1, 1]
+    if column_info is not None and lo is not None:
+        dyn = column_info.get('dynamic_cols', column_info.get('output_cols', []))
+        col = next((c for c in (columns or dyn[:1]) if c in dyn), None)
+        if col is not None:
+            idx = dyn.index(col)
+            K = mean.shape[1]; N = min(150, mean.shape[0])
+            t_min = _time_minutes(N, K, _subsample(config))
+            _draw_band_panel(ax, t_min, _chain_series(target, idx, N, K),
+                             _chain_series(mean, idx, N, K),
+                             _chain_series(lo, idx, N, K),
+                             _chain_series(hi, idx, N, K), 2.0,
+                             pred.get('pred_lower') is not None,
+                             show_legend=True, title=col)
+            ax.set_xlabel('Time (min)', fontsize=8)
+        else:
+            ax.set_visible(False)
+    else:
+        ax.set_visible(False)
+
+    # (1,2) worst-calibrated
+    ax = axes[1, 2]
+    if 'PICP_95' in metrics_df.columns:
+        df = metrics_df.assign(_s=(metrics_df['PICP_95'] - nominal).abs()
+                               ).nlargest(12, '_s').iloc[::-1]
+        labels = (df['Output'].astype(str).values if 'Output' in df.columns
+                  else df.index.astype(str).values)
+        ax.barh(np.arange(len(df)), df['_s'].values, color='indianred',
+                edgecolor='black', alpha=0.85)
+        ax.set_yticks(np.arange(len(df))); ax.set_yticklabels(labels, fontsize=6)
+        ax.set_xlabel(f'|PICP − {nominal:.0%}|'); ax.set_title('Worst-calibrated')
+        ax.grid(True, alpha=0.3, axis='x')
+    else:
+        ax.set_visible(False)
+
+    plt.suptitle(f'UQ Dashboard — Phase {phase} · {method} · target {nominal:.0%}',
+                 fontsize=15, y=1.0)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+def plot_uq_comparison(
+    comparison_df: pd.DataFrame,
+    nominal: float = 0.95,
+    figsize: Tuple[int, int] = (16, 11),
+    save_path: Optional[PathLike] = None,
+) -> plt.Figure:
+    """
+    Cross-phase × method UQ comparison from the notebook's ``comparison`` table.
+
+    Panels: (a) R² grouped MC vs PI3NN per phase, (b) calibration error
+    |PICP−nominal|, (c) MPIW (sharpness), (d) coverage-vs-sharpness tradeoff
+    scatter (ideal = high coverage at low width, top-left).
+    """
+    df = comparison_df.copy()
+    fig, axes = plt.subplots(2, 2, figsize=figsize)
+    if df.empty:
+        axes[0, 0].text(0.5, 0.5, 'No comparison rows', ha='center')
+        return fig
+
+    methods = list(dict.fromkeys(df['Method']))
+    method_color = {'mc_dropout': 'steelblue', 'pi3nn': 'darkorange'}
+    method_marker = {'mc_dropout': 'o', 'pi3nn': 's'}
+    rows = list(dict.fromkeys(df['Model']))  # one row per model (incl. domains)
+    x = np.arange(len(rows))
+    w = 0.8 / max(len(methods), 1)
+
+    def _vals(metric, method):
+        sub = df[df['Method'] == method].set_index('Model')
+        return [sub.loc[r, metric] if r in sub.index else np.nan for r in rows]
+
+    # (a) R²
+    ax = axes[0, 0]
+    for mi, m in enumerate(methods):
+        ax.bar(x + (mi - (len(methods) - 1) / 2) * w, _vals('Mean_R2', m), w,
+               label=m.replace('_', ' '), color=method_color.get(m), edgecolor='black', alpha=0.85)
+    ax.set_xticks(x); ax.set_xticklabels(rows, rotation=60, ha='right', fontsize=7)
+    ax.set_ylabel('Mean R²'); ax.set_title('Accuracy'); ax.legend(fontsize=8)
+    ax.grid(True, alpha=0.3, axis='y')
+
+    # (b) calibration error
+    ax = axes[0, 1]
+    picp_col = 'PICP_recal' if 'PICP_recal' in df.columns else 'PICP_raw'
+    for mi, m in enumerate(methods):
+        ce = [abs(v - nominal) if np.isfinite(v) else np.nan for v in _vals(picp_col, m)]
+        ax.bar(x + (mi - (len(methods) - 1) / 2) * w, ce, w,
+               label=m.replace('_', ' '), color=method_color.get(m), edgecolor='black', alpha=0.85)
+    ax.set_xticks(x); ax.set_xticklabels(rows, rotation=60, ha='right', fontsize=7)
+    ax.set_ylabel(f'|{picp_col} − {nominal:.0%}|'); ax.set_title('Calibration error')
+    ax.legend(fontsize=8); ax.grid(True, alpha=0.3, axis='y')
+
+    # (c) MPIW
+    ax = axes[1, 0]
+    for mi, m in enumerate(methods):
+        ax.bar(x + (mi - (len(methods) - 1) / 2) * w, _vals('MPIW', m), w,
+               label=m.replace('_', ' '), color=method_color.get(m), edgecolor='black', alpha=0.85)
+    ax.set_xticks(x); ax.set_xticklabels(rows, rotation=60, ha='right', fontsize=7)
+    ax.set_ylabel('MPIW'); ax.set_title('Sharpness (interval width)')
+    ax.legend(fontsize=8); ax.grid(True, alpha=0.3, axis='y')
+
+    # (d) coverage vs sharpness tradeoff
+    ax = axes[1, 1]
+    for _, row in df.iterrows():
+        m = row['Method']
+        ax.scatter(row.get('MPIW', np.nan), row.get(picp_col, np.nan),
+                   marker=method_marker.get(m, 'o'), s=70,
+                   color=method_color.get(m), edgecolor='black', alpha=0.85)
+        ax.annotate(str(row['Phase']),
+                    (row.get('MPIW', np.nan), row.get(picp_col, np.nan)),
+                    fontsize=7, xytext=(3, 3), textcoords='offset points')
+    ax.axhline(nominal, color='red', ls='--', alpha=0.6, label=f'nominal {nominal:.0%}')
+    ax.set_xlabel('MPIW (sharpness →)'); ax.set_ylabel('PICP (coverage ↑)')
+    ax.set_title('Coverage vs sharpness  (ideal: top-left)')
+    handles = [Line2D([], [], marker=method_marker.get(m, 'o'), ls='',
+                      color=method_color.get(m), label=m.replace('_', ' '))
+               for m in methods]
+    ax.legend(handles=handles, fontsize=8, loc='lower right')
+    ax.grid(True, alpha=0.3)
+
+    plt.suptitle('Uncertainty Quantification — cross-phase comparison', fontsize=15)
+    plt.tight_layout()
+    if save_path:
+        save_figure(fig, save_path)
+    return fig
+
+
+# ───────────────────────────────────────────────────────────────────────
 # Main Plotter Class
 # ───────────────────────────────────────────────────────────────────────
 
@@ -2320,6 +3525,121 @@ class SurrogatePlotter:
             phase_metrics, metric=metric, labels=labels,
             save_path=self._get_save_path('phase_comparison'),
         )
+
+    # ────────────────────────── Uncertainty plots ──────────────────────────
+    def plot_uncertainty_dashboard(
+        self,
+        results: Any,
+        column_info: Optional[Dict[str, Any]] = None,
+        config: Optional[Any] = None,
+        columns: Optional[List[str]] = None,
+    ) -> plt.Figure:
+        """One combined UQ dashboard figure for a ``UQResults`` (saved as ``uq_dashboard``)."""
+        return plot_uncertainty_dashboard(
+            results, column_info=column_info, config=config, columns=columns,
+            save_path=self._get_save_path('uq_dashboard'),
+        )
+
+    def plot_cdu_io(
+        self,
+        results: Any,
+        column_info: Dict[str, Any],
+        cdu_ids: Optional[List[int]] = None,
+        config: Optional[Any] = None,
+        n_cdus: int = 3,
+    ) -> Dict[int, plt.Figure]:
+        """Per-CDU StandardInputOutput-style figures (11 outputs + uncertainty).
+
+        Saved as ``cdu_<id>_io_uncertainty.png`` under ``output_dir`` when set.
+        """
+        save_dir = self.output_dir / 'cdu_io' if self.output_dir else None
+        return plot_cdu_io_uncertainty(
+            results.predictions_dict, column_info, cdu_ids=cdu_ids, config=config,
+            n_cdus=n_cdus, recal_scale=getattr(results, 'recal_scale', 1.0),
+            save_dir=save_dir,
+        )
+
+    def plot_cdu_outputs(
+        self,
+        results: Any,
+        column_info: Dict[str, Any],
+        cdu_ids: Optional[List[int]] = None,
+        outputs: Optional[List[str]] = None,
+        config: Optional[Any] = None,
+        n_cdus: int = 3,
+    ) -> Dict[Tuple[int, str], plt.Figure]:
+        """Per-CDU, per-output **standalone** uncertainty figures.
+
+        One full-size plot for each selected CDU × output (all 11 by default),
+        saved as ``cdu_<id>_<output>_uncertainty.png`` under ``output_dir``.
+        Use this when the packed 11-panel grid from :meth:`plot_cdu_io` is too
+        small to read individual outputs.
+        """
+        save_dir = self.output_dir / 'cdu_outputs' if self.output_dir else None
+        return plot_cdu_output_uncertainty(
+            results.predictions_dict, column_info, cdu_ids=cdu_ids, outputs=outputs,
+            config=config, n_cdus=n_cdus,
+            recal_scale=getattr(results, 'recal_scale', 1.0), save_dir=save_dir,
+        )
+
+    def plot_uncertainty_suite(
+        self,
+        results: Any,
+        column_info: Optional[Dict[str, Any]] = None,
+        config: Optional[Any] = None,
+        columns: Optional[List[str]] = None,
+        cdu_ids: Optional[List[int]] = None,
+        output_types: Optional[List[str]] = None,
+        n_sigma: float = 2.0,
+        dashboard: bool = True,
+    ) -> Dict[str, plt.Figure]:
+        """
+        Full UQ visual suite for a ``UQResults`` (MC dropout or PI3NN).
+
+        Produces (saving each if ``output_dir`` is set):
+        - ``dashboard`` — combined per-phase dashboard (set ``dashboard=False`` to skip);
+        - ``reliability`` (calibration + sharpness), ``uncertainty_vs_error``,
+          ``uncertainty_by_group``;
+        - when ``column_info`` is given: a representative ``predictions_uncertainty``
+          band, a ``group_timeseries`` (per-group aggregated), and a ``cdu_timeseries``
+          (per selected CDU). Pass ``config`` for a physical-time x-axis.
+        """
+        figures: Dict[str, plt.Figure] = {}
+        metrics_df = results.metrics_df
+        pred = results.predictions_dict
+        recal_scale = getattr(results, 'recal_scale', 1.0)
+        nominal = getattr(results, 'nominal_coverage', 0.95)
+
+        if dashboard:
+            figures['dashboard'] = self.plot_uncertainty_dashboard(
+                results, column_info=column_info, config=config, columns=columns)
+
+        figures['reliability'] = plot_reliability_diagram(
+            pred, recal_scale=recal_scale, nominal=nominal,
+            save_path=self._get_save_path('uq_reliability'))
+        figures['uncertainty_vs_error'] = plot_uncertainty_vs_error(
+            metrics_df, save_path=self._get_save_path('uq_sigma_vs_error'))
+        figures['uncertainty_by_group'] = plot_uncertainty_by_group(
+            metrics_df, nominal=nominal,
+            save_path=self._get_save_path('uq_by_group'))
+
+        if column_info is not None:
+            dynamic_cols = column_info.get('dynamic_cols', column_info.get('output_cols', []))
+            steps = pred.get('pred_mean')
+            steps = steps.shape[1] if steps is not None else 1
+            figures['predictions_uncertainty'] = plot_prediction_with_uncertainty(
+                pred, dynamic_cols, columns=columns, n_sigma=n_sigma,
+                recal_scale=recal_scale, prediction_steps=steps, config=config,
+                save_path=self._get_save_path('uq_predictions'))
+            figures['group_timeseries'] = plot_group_uncertainty_timeseries(
+                pred, column_info, config=config, recal_scale=recal_scale,
+                save_path=self._get_save_path('uq_group_timeseries'))
+            if cdu_ids is not None or config is not None:
+                figures['cdu_timeseries'] = plot_cdu_uncertainty_timeseries(
+                    pred, column_info, cdu_ids=cdu_ids, config=config,
+                    recal_scale=recal_scale,
+                    save_path=self._get_save_path('uq_cdu_timeseries'))
+        return figures
 
     # ───────────────────────── Extended evaluation suite ───────────────────
     def plot_evaluation_suite_extended(
