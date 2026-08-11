@@ -14,6 +14,7 @@ import torch.nn as nn
 
 from .configs import HybridDeepONetConfig
 from .deeponet import FourierFeatures
+from .multirate import MultiRateOperatorModel
 
 
 class CDUEmbeddingLayer(nn.Module):
@@ -447,6 +448,25 @@ class HybridDeepONet(nn.Module):
         )
 
 
+class MultiRateHybridDeepONet(MultiRateOperatorModel):
+    """Phase 3 on the multi-rate task: the phase 2 operator core plus phase
+    3's identity — a learnable per-output blend gate on every head
+    (``head_mode='alpha'``, sigmoid init 0.5). The CDU-embedding / algebraic
+    pathway of the legacy per-CDU dataset has no analogue on the all-CDU
+    chunk-store task and is not part of this mode."""
+
+    def __init__(self, config: HybridDeepONetConfig, column_info: Dict[str, Any]):
+        super().__init__(
+            config, column_info, head_mode='alpha',
+            encoder_hidden=config.branch_lstm_hidden,
+            encoder_layers=config.branch_lstm_layers,
+            n_basis=config.basis_dim,
+            trunk_hidden=config.trunk_hidden_sizes[0] if config.trunk_hidden_sizes else 64,
+            n_fourier=getattr(config, 'trunk_n_fourier', 8),
+            dropout=config.branch_lstm_dropout,
+        )
+
+
 def hybrid_deeponet(
     config: HybridDeepONetConfig,
     column_info: Optional[Dict[str, Any]] = None,
@@ -473,8 +493,14 @@ def hybrid_deeponet(
     Returns
     -------
     HybridDeepONet
-        Instantiated model
+        Instantiated model (``MultiRateHybridDeepONet`` when ``config.multi_rate``)
     """
+    # Multi-rate mode: group-structured model on the chunk-store task
+    if getattr(config, 'multi_rate', False):
+        if column_info is None:
+            raise ValueError("multi-rate hybrid_deeponet requires column_info")
+        return MultiRateHybridDeepONet(config, column_info)
+
     if column_info is not None:
         n_inputs = column_info.get('n_inputs', len(column_info.get('input_cols', [])))
         n_temporal = column_info.get('n_temporal', len(column_info.get('temporal_cols', [])))
@@ -509,5 +535,6 @@ __all__ = [
     'AlgebraicPathwayWithCDU',
     'TemporalDeepONetWithFixes',
     'HybridDeepONet',
+    'MultiRateHybridDeepONet',
     'hybrid_deeponet',
 ]

@@ -21,6 +21,7 @@ class ScenarioType(Enum):
     T_EXT_STEP = "t_ext_step"          # NEW: External temperature steps
     T_EXT_RAMP = "t_ext_ramp"          # NEW: External temperature ramps
     COMBINED_STRESS = "combined_stress" # NEW: Simultaneous Q_flow + T_ext changes
+    JOB_PULSE = "job_pulse"            # NEW: HPC job square-pulse 
 
 
 class Phase(Enum):
@@ -61,6 +62,7 @@ class ScenarioSpec:
     diurnal_params: Optional[Dict] = field(default=None, repr=False)
     ou_params: Optional[Dict] = field(default=None, repr=False)
     combined_params: Optional[Dict] = field(default=None, repr=False)
+    pulse_params: Optional[Dict] = field(default=None, repr=False)
     
     @property
     def total_duration(self) -> int:
@@ -164,11 +166,13 @@ class SteadyStateGridGenerator:
 
 class StepResponseGenerator:
     """Generate step response scenarios for Q_flow"""
-    
-    # More step sizes for better coverage
-    STEP_SIZES = [0.10, 0.15, 0.25, 0.30, 0.40, 0.50, 
-                  -0.10, -0.15, -0.25, -0.30, -0.40, -0.50]
-    BASELINE_LEVELS = [0.20, 0.35, 0.50, 0.65, 0.80]
+
+    # More step sizes for better coverage, including extreme idle<->full swings
+    # (cluster drain / large-job launch): +-0.65 and +-0.85 from low/high
+  
+    STEP_SIZES = [0.10, 0.15, 0.25, 0.30, 0.40, 0.50, 0.65, 0.85,
+                  -0.10, -0.15, -0.25, -0.30, -0.40, -0.50, -0.65, -0.85]
+    BASELINE_LEVELS = [0.10, 0.20, 0.35, 0.50, 0.65, 0.80, 0.90]
     
     # Timing
     HOLD_BEFORE = 180    # 3 min at baseline (reduced from 5)
@@ -504,8 +508,11 @@ class CombinedStressGenerator:
 
 class SinusoidalGenerator:
     """Generate sinusoidal/diurnal pattern scenarios"""
-    
-    PERIODS_MINUTES = [10, 20, 30, 45, 60]  # More variety
+
+    # 1-5 min periods put oscillation energy INSIDE the surrogate's 3-300 s
+    # prediction horizon (the >=10 min periods look like slow ramps within any
+    # single 300 s window); 10-60 min periods cover plant-loop timescales.
+    PERIODS_MINUTES = [1, 2, 5, 10, 20, 30, 45, 60]
     
     def __init__(
         self,
@@ -533,7 +540,9 @@ class SinusoidalGenerator:
         
         for t_ext in t_ext_values:
             for period_min in self.periods_minutes:
-                duration = period_min * 60 * 2  # Two full periods
+                # Two full periods, but at least 10 min so short-period
+                # scenarios contribute many cycles, not transition slivers.
+                duration = max(period_min * 60 * 2, 600)
                 
                 scenario = ScenarioSpec(
                     scenario_type=ScenarioType.SINUSOIDAL,
@@ -590,6 +599,73 @@ class SinusoidalGenerator:
                 scenarios.append(scenario)
                 scenario_id += 1
         
+        return scenarios
+
+
+class JobPulseGenerator:
+    """
+    Generate HPC job-like square-pulse trains on Q_flow.
+
+    Cabinet-level power in production HPC systems is dominated by job starts
+    and stops: near-instantaneous transitions between discrete load levels
+    with dwell times from tens of seconds to minutes. None of the other
+    scenario families produce this signal class (steps give ONE transition per
+    ~11 min scenario; sinusoids are smooth; OU is small-amplitude).
+
+    These trains are also the primary training signal for future-forcing
+    surrogates: each 300 s future-input window contains multiple known
+    upcoming transitions whose thermal/hydraulic consequences the model must
+    predict. Two flavors:
+
+    - ``regular``: periodic duty-cycled pulses (baseline<->high, fixed dwell
+      drawn from 30 s-5 min) — clean system-identification probes.
+    - ``poisson``: random job arrivals with exponential dwell and per-pulse
+      amplitude — realistic scheduler traffic.
+    """
+
+    DWELL_CHOICES_S = [30, 60, 120, 180, 300]
+    RAMP_CHOICES_S = [5, 10, 15]  # job start/stop is near-instant at cabinet level
+
+    def __init__(
+        self,
+        n_scenarios: int = 40,
+        duration_per_scenario: int = 780,   # 13 min
+        seed: int = 42
+    ):
+        self.n_scenarios = n_scenarios
+        self.duration_per_scenario = duration_per_scenario
+        self.seed = seed
+        self.rng = np.random.RandomState(seed)
+
+    def generate(self) -> List[ScenarioSpec]:
+        scenarios = []
+        for scenario_id in range(self.n_scenarios):
+            flavor = "regular" if scenario_id % 2 == 0 else "poisson"
+            baseline = self.rng.uniform(0.10, 0.55)
+            amplitude = self.rng.uniform(0.15, min(0.40, 0.95 - baseline))
+            scenario = ScenarioSpec(
+                scenario_type=ScenarioType.JOB_PULSE,
+                scenario_id=scenario_id,
+                duration_seconds=self.duration_per_scenario,
+                operating_points=[OperatingPoint(
+                    q_flow_fraction=baseline,
+                    t_air_k=293.0 + self.rng.uniform(0, 16),  # wide T_air coverage
+                    t_ext_k=270.0 + self.rng.uniform(0, 40),
+                )],
+                description=f"Job pulses ({flavor}): base={baseline:.0%}, "
+                            f"amp=+{amplitude:.0%}"
+            )
+            scenario.pulse_params = {
+                "flavor": flavor,
+                "baseline": baseline,
+                "amplitude": amplitude,
+                "dwell_s": int(self.rng.choice(self.DWELL_CHOICES_S)),
+                "ramp_s": int(self.rng.choice(self.RAMP_CHOICES_S)),
+                "duty": float(self.rng.uniform(0.3, 0.7)),
+                "arrival_rate_hz": 1.0 / self.rng.uniform(60, 240),
+                "seed": self.seed + scenario_id,
+            }
+            scenarios.append(scenario)
         return scenarios
 
 
@@ -702,13 +778,18 @@ def generate_all_scenarios(
     combined_gen = CombinedStressGenerator(seed=seed)
     all_scenarios.extend(combined_gen.generate())
     
-    # 7. Sinusoidal/Diurnal (expanded)
+    # 7. Sinusoidal/Diurnal (expanded, incl. 1-5 min periods)
     sin_gen = SinusoidalGenerator(seed=seed)
     all_scenarios.extend(sin_gen.generate())
-    
-    # 8. Random Realistic (expanded)
+
+    # 8. Job pulse trains (NEW: sub-horizon square-wave events; the primary
+    #    excitation for future-forcing surrogates)
+    pulse_gen = JobPulseGenerator(seed=seed)
+    all_scenarios.extend(pulse_gen.generate())
+
+    # 9. Random Realistic (expanded)
     if include_random:
         rand_gen = RandomRealisticGenerator(seed=seed)
         all_scenarios.extend(rand_gen.generate())
-    
+
     return all_scenarios

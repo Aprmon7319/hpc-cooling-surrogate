@@ -107,6 +107,8 @@ class SystematicInputGenerator:
         sequence_method: str = "monotonic",
         apply_jitter: bool = True,
         independent_cdus: bool = True,  # NEW: Enable independent CDU scenarios
+        global_t_ext: bool = True,      # NEW: designed plant-wide T_ext schedule
+        global_load_events: bool = True,  # NEW: correlated facility load events
     ) -> Tuple[pd.DataFrame, pd.DataFrame, List[ScenarioSpec]]:
         """
         Generate complete systematic input dataset.
@@ -170,14 +172,41 @@ class SystematicInputGenerator:
         logger.info(f"   Target duration: {total_duration_seconds / 3600:.1f} hours")
         
         if independent_cdus:
-            # Step 2: Build independent sequences for each CDU
+            # Step 2: Build the facility-level (shared) schedules first
+            t_ext_schedule = None
+            load_factor = None
+            schedule_meta = {}
+            if global_t_ext or global_load_events:
+                from .global_schedules import (
+                    build_global_t_ext_schedule, build_global_load_factor)
+                # 25% margin: per-CDU sequences can overshoot the target
+                # duration; the builder trims everything to the final length.
+                n_sched = int(total_duration_seconds / self.timestep_seconds * 1.25) + 1
+                if global_t_ext:
+                    t_ext_schedule, t_ext_segments = build_global_t_ext_schedule(
+                        n_sched, self.timestep_seconds, seed=self.seed + 101)
+                    schedule_meta['t_ext_segments'] = t_ext_segments
+                    logger.info(f"   Global T_ext schedule: {len(t_ext_segments)} "
+                                f"weather segments")
+                if global_load_events:
+                    load_factor, load_events = build_global_load_factor(
+                        n_sched, self.timestep_seconds, seed=self.seed + 202)
+                    schedule_meta['load_events'] = load_events
+                    logger.info(f"   Global load factor: {len(load_events)} "
+                                f"facility events")
+
+            # Step 2b: Build independent sequences for each CDU
             logger.info("\n2. Building independent CDU sequences (LHS sampling)...")
-            
+
             raw_df = self.builder.build_independent_cdu_sequences(
                 all_scenarios=scenarios,
                 total_duration_seconds=total_duration_seconds,
-                sequencer=self.sequencer
+                sequencer=self.sequencer,
+                t_ext_schedule=t_ext_schedule,
+                global_load_factor=load_factor,
             )
+            if schedule_meta:
+                raw_df.attrs['global_schedules'] = schedule_meta
             
             # Log diversity statistics
             if hasattr(raw_df, 'attrs') and 'cdu_metadata' in raw_df.attrs:
@@ -309,7 +338,9 @@ def generate_systematic_fmu_dataset(
     include_random: bool = True,
     sequence_method: str = "monotonic",
     apply_jitter: bool = True,
-    independent_cdus: bool = True  # NEW: default to independent mode
+    independent_cdus: bool = True,  # NEW: default to independent mode
+    global_t_ext: bool = True,      # NEW: designed plant-wide T_ext schedule
+    global_load_events: bool = True,  # NEW: correlated facility load events
 ) -> Dict:
     """
     Generate complete systematic FMU-compatible dataset.
@@ -393,7 +424,9 @@ def generate_systematic_fmu_dataset(
         include_random=include_random,
         sequence_method=sequence_method,
         apply_jitter=apply_jitter,
-        independent_cdus=independent_cdus
+        independent_cdus=independent_cdus,
+        global_t_ext=global_t_ext,
+        global_load_events=global_load_events,
     )
     
     # Save output if requested
@@ -444,7 +477,9 @@ def generate_systematic_fmu_dataset(
         'fmu_input': fmu_input_df,
         'raw_input': raw_input_df,
         'scenarios': scenarios,
-        'filename': filename
+        'filename': filename,
+        'global_schedules': (raw_input_df.attrs.get('global_schedules', {})
+                             if hasattr(raw_input_df, 'attrs') else {}),
     }
 
 

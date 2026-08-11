@@ -1,8 +1,13 @@
 import logging
+import json
+import shutil
+import time
+from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 import pandas as pd
 import numpy as np
+import pyarrow.parquet as pq
 from raps.config import ConfigManager
 from raps.cooling import ThermoFluidsModel
 
@@ -164,9 +169,26 @@ class FMUOutputGenerator:
         self,
         input_data: pd.DataFrame,
         output_file: Optional[str] = None,
-        save_stabilization: bool = False
-    ) -> pd.DataFrame:
-        """Generate FMU output from input data"""
+        save_stabilization: bool = False,
+        flush_every: int = 0
+    ) -> Optional[pd.DataFrame]:
+        """
+        Generate FMU output from input data.
+
+        If ``flush_every > 0``, the output is checkpointed to disk every
+        ~``flush_every`` steps as sequential part files and the in-memory history
+        buffer is cleared, so peak memory stays bounded no matter how long the run
+        is. The FMU's internal state is NOT touched by a flush -- the simulation
+        continues seamlessly with no re-stabilization. The parts are streamed into
+        a single ``output_file`` at the end and then deleted.
+
+        Returns the full output DataFrame when ``flush_every == 0`` (legacy
+        behavior); returns ``None`` when ``flush_every > 0`` (the complete result
+        is on disk at ``output_file``, never fully materialized in memory).
+        """
+        if flush_every and not output_file:
+            raise ValueError("flush_every > 0 requires an output_file to stream to")
+
         self.reset_model()
         
         # Extract first row for stabilization
@@ -186,6 +208,18 @@ class FMUOutputGenerator:
         self.logger.info(f"Running operational simulation for {n_steps} steps...")
         current_time = stabilization_summary.get('total_steps', 0) * self.step_size
         
+        # Checkpoint setup: stream to sequential part files for bounded memory
+        parts_dir = None
+        part_index = 0
+        steps_done = 0
+        if flush_every:
+            parts_dir = self._parts_dir(output_file)
+            if parts_dir.exists():
+                # discard stale parts from a previous (crashed/aborted) run
+                shutil.rmtree(parts_dir, ignore_errors=True)
+            parts_dir.mkdir(parents=True, exist_ok=True)
+            self.logger.info(f"Checkpointing every ~{flush_every} steps to {parts_dir}")
+
         # Process in chunks for better memory management
         chunk_size = 1000
         for chunk_start in range(0, n_steps, chunk_size):
@@ -204,12 +238,27 @@ class FMUOutputGenerator:
                 
                 current_time += self.step_size
             
+            steps_done = chunk_end
+
+            # Checkpoint: flush the history buffer to a part file and clear it.
+            # Clears ONLY the output buffer -- the FMU keeps its state and steps on.
+            if flush_every and len(self.model.fmu_history) >= flush_every:
+                part_index = self._flush_history(parts_dir, part_index, steps_done)
+
             # Progress logging
             if chunk_end % 1800 == 0:
                 progress_pct = (chunk_end / n_steps) * 100
                 self.logger.info(f"Progress: {chunk_end}/{n_steps} ({progress_pct:.1f}%)")
         
-        # Create output DataFrame efficiently
+        # Checkpointed run: flush the final partial buffer, consolidate the part
+        # files into a single output file, and return (data is on disk, not in RAM).
+        if flush_every:
+            part_index = self._flush_history(parts_dir, part_index, steps_done)
+            self._consolidate_parts(parts_dir, output_file)
+            self.logger.info("Simulation complete (streamed to disk)")
+            return None
+
+        # Legacy path: build the full DataFrame in memory and write once
         output_df = pd.DataFrame.from_records(self.model.fmu_history)
         
         # Save to file if requested
@@ -218,6 +267,54 @@ class FMUOutputGenerator:
         
         self.logger.info("Simulation complete")
         return output_df
+
+    @staticmethod
+    def _parts_dir(output_file: str) -> Path:
+        """Directory holding the sequential checkpoint part files for an output file."""
+        p = Path(output_file)
+        return p.parent / f"{p.stem}_parts"
+
+    def _flush_history(self, parts_dir: Path, part_index: int, steps_done: int) -> int:
+        """
+        Write the current history buffer to the next part file and clear it.
+
+        Each part is a self-contained, immediately-durable parquet covering a
+        distinct range of steps (parts are sequential segments, not redundant
+        copies). Returns the next part index.
+        """
+        history = self.model.fmu_history
+        if not history:
+            return part_index
+
+        df = pd.DataFrame.from_records(history)
+        part_path = parts_dir / f"part_{part_index:05d}.parquet"
+        tmp_path = parts_dir / f".part_{part_index:05d}.parquet.tmp"
+
+        # Atomic + retried write so a transient filesystem error (e.g. EIO 
+        #  doesn't kill a long run. Buffer cleared only after success.
+        _atomic_write_with_retries(
+            lambda p: df.to_parquet(p, index=False, engine='pyarrow', compression='snappy'),
+            part_path, tmp_path, logger=self.logger,
+        )
+        history.clear()
+
+        # Rolling progress marker -- best effort, never fail the run on it
+        try:
+            with open(parts_dir / "_progress.json", "w") as f:
+                json.dump({
+                    "steps_completed": steps_done,
+                    "parts_written": part_index + 1,
+                    "timestamp": datetime.now().isoformat(),
+                }, f)
+        except OSError:
+            pass
+
+        self.logger.info(f"  [checkpoint] {part_path.name} written (steps_completed={steps_done})")
+        return part_index + 1
+
+    def _consolidate_parts(self, parts_dir: Path, output_file: str):
+        """Stream the part files into one parquet (one part in memory at a time)."""
+        consolidate_checkpoint_parts(parts_dir, output_file, logger=self.logger)
 
     def generate_from_file(
         self,
@@ -393,3 +490,93 @@ def generate_fmu_output(
         **config_overrides
     ) as generator:
         return generator.generate_from_file(input_file, output_file)
+
+
+# Transient-IO resilience for checkpoint writes (e.g. EIO on Lustre/NFS file systems)
+CHECKPOINT_MAX_RETRIES = 5
+CHECKPOINT_RETRY_DELAY = 3.0  # seconds; backoff grows linearly per attempt
+
+
+def _atomic_write_with_retries(write_fn, target_path, tmp_path, logger=None,
+                               max_retries=CHECKPOINT_MAX_RETRIES,
+                               retry_delay=CHECKPOINT_RETRY_DELAY):
+    """
+    Call ``write_fn(tmp_path)`` then atomically rename tmp_path -> target_path,
+    retrying on OSError (transient filesystem errors such as EIO on Lustre/NFS).
+    The atomic rename guarantees a reader never sees a half-written target file.
+    Raises the last OSError if all attempts fail.
+    """
+    target_path = Path(target_path)
+    tmp_path = Path(tmp_path)
+    last_err = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            write_fn(tmp_path)
+            tmp_path.replace(target_path)
+            return
+        except OSError as e:
+            last_err = e
+            if logger is not None:
+                logger.warning(
+                    f"  [checkpoint] write failed for {target_path.name} "
+                    f"(attempt {attempt}/{max_retries}): {e}"
+                )
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            if attempt < max_retries:
+                time.sleep(retry_delay * attempt)
+    raise last_err
+
+
+def consolidate_checkpoint_parts(parts_dir, output_file: str, keep_parts: bool = False, logger=None):
+    """
+    Merge sequential checkpoint part files into a single parquet, streaming one
+    part at a time (bounded memory). Use this to recover the output of a run that
+    crashed mid-simulation -- point it at the leftover ``*_parts`` directory.
+
+    Parameters
+    ----------
+    parts_dir : str or Path
+        Directory containing part_*.parquet checkpoint files.
+    output_file : str
+        Destination single parquet file.
+    keep_parts : bool
+        If False (default), the parts directory is removed after a successful merge.
+    """
+    parts_dir = Path(parts_dir)
+    part_files = sorted(parts_dir.glob("part_*.parquet"))
+    if not part_files:
+        raise FileNotFoundError(f"No part_*.parquet files found in {parts_dir}")
+
+    Path(output_file).parent.mkdir(parents=True, exist_ok=True)
+
+    output_file = Path(output_file)
+    tmp_output = output_file.parent / f".{output_file.name}.tmp"
+
+    def _merge(tmp_path):
+        writer = None
+        try:
+            for pf in part_files:
+                table = pq.read_table(pf)
+                if writer is None:
+                    writer = pq.ParquetWriter(str(tmp_path), table.schema, compression='snappy')
+                writer.write_table(table)
+                del table
+        finally:
+            if writer is not None:
+                writer.close()
+
+    # Atomic + retried merge so a transient FS error doesn't lose the parts
+    _atomic_write_with_retries(_merge, output_file, tmp_output, logger=logger)
+
+    # Parts merged successfully -> drop them so only the single file remains
+    if not keep_parts:
+        shutil.rmtree(parts_dir, ignore_errors=True)
+
+    if logger is not None:
+        size_mb = Path(output_file).stat().st_size / (1024 * 1024)
+        logger.info(f"Consolidated {len(part_files)} checkpoint parts -> {output_file} ({size_mb:.1f} MB)")
+
+    return output_file

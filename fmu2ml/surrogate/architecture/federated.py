@@ -12,12 +12,12 @@ Shared temporal encoder with 6 specialized decoder heads:
 Fusion: z[k] = branch(u) ⊙ tbranch(y) ⊙ trunk(t_k) (Hadamard product)
 """
 
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 import numpy as np
 import torch
 import torch.nn as nn
 
-from .configs import FederatedConfig
+from .configs import FederatedConfig, zero_persistence_heads
 
 
 class BranchNetwork(nn.Module):
@@ -116,6 +116,59 @@ class TBranchNetwork(nn.Module):
         attn_w = torch.softmax(self.attention(lstm_out), dim=1)
         context = torch.sum(lstm_out * attn_w, dim=1)
         return self.projection(context)
+
+
+class AttentionEncoder(nn.Module):
+    """
+    Transformer-encoder temporal backbone with attention pooling.
+
+    Drop-in for ``BranchNetwork``/``TBranchNetwork`` (same ``(B, seq, input_size)
+    -> (B, n_basis)`` contract); selected by ``config.encoder_type == "attention"``.
+    Handles the variable-length per-branch windows of the multi-rate model.
+    """
+
+    def __init__(self, input_size: int, hidden_size: int, n_layers: int,
+                 n_basis: int, dropout: float, n_heads: int = 4):
+        super().__init__()
+        if hidden_size % n_heads != 0:
+            n_heads = max(1, _largest_divisor_leq(hidden_size, 8))
+        self.in_proj = nn.Linear(input_size, hidden_size)
+        layer = nn.TransformerEncoderLayer(
+            d_model=hidden_size, nhead=n_heads, dim_feedforward=hidden_size * 2,
+            dropout=dropout, batch_first=True, activation='gelu',
+        )
+        self.encoder = nn.TransformerEncoder(layer, num_layers=n_layers)
+        self.norm = nn.LayerNorm(hidden_size)
+        self.attention = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size // 2), nn.Tanh(),
+            nn.Linear(hidden_size // 2, 1),
+        )
+        self.projection = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size), nn.LayerNorm(hidden_size),
+            nn.GELU(), nn.Dropout(dropout), nn.Linear(hidden_size, n_basis),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.encoder(self.in_proj(x))
+        h = self.norm(h)
+        w = torch.softmax(self.attention(h), dim=1)
+        return self.projection(torch.sum(h * w, dim=1))
+
+
+def _largest_divisor_leq(n: int, cap: int) -> int:
+    """Largest divisor of ``n`` that is <= ``cap`` (>=1)."""
+    for d in range(min(cap, n), 0, -1):
+        if n % d == 0:
+            return d
+    return 1
+
+
+def make_temporal_encoder(encoder_type: str, input_size: int, hidden_size: int,
+                          n_layers: int, n_basis: int, dropout: float) -> nn.Module:
+    """Build a temporal encoder backbone (``"lstm"`` or ``"attention"``)."""
+    if encoder_type == 'attention':
+        return AttentionEncoder(input_size, hidden_size, n_layers, n_basis, dropout)
+    return BranchNetwork(input_size, hidden_size, n_layers, n_basis, dropout)
 
 
 class FourierTrunkNetwork(nn.Module):
@@ -309,27 +362,47 @@ class FederatedDeepMMNet(nn.Module):
         decoder_hidden = config.head_hidden_sizes.get('G_T', [256, 128])[0]
         decoder_hidden_small = config.head_hidden_sizes.get('G_Vs', [128, 64])[0]
 
-        # Shared encoder
-        self.branch = BranchNetwork(
-            input_size=n_inputs,
-            hidden_size=branch_hidden,
-            n_layers=n_layers,
-            n_basis=n_basis,
-            dropout=dropout,
-        )
-        self.tbranch = TBranchNetwork(
-            input_size=n_dynamic,
-            hidden_size=tbranch_hidden,
-            n_layers=n_layers,
-            n_basis=n_basis,
-            dropout=dropout,
-        )
-        self.trunk = FourierTrunkNetwork(
-            n_fourier=n_fourier,
-            hidden_size=trunk_hidden,
-            n_basis=n_basis,
-            prediction_steps=config.prediction_steps,
-        )
+        self.multi_rate = bool(getattr(config, 'multi_rate', False))
+        enc_type = getattr(config, 'encoder_type', 'lstm')
+
+        if not self.multi_rate:
+            # ── Single shared encoder (legacy; byte-for-byte the original) ──
+            self.branch = BranchNetwork(
+                input_size=n_inputs, hidden_size=branch_hidden,
+                n_layers=n_layers, n_basis=n_basis, dropout=dropout,
+            )
+            self.tbranch = TBranchNetwork(
+                input_size=n_dynamic, hidden_size=tbranch_hidden,
+                n_layers=n_layers, n_basis=n_basis, dropout=dropout,
+            )
+            self.trunk = FourierTrunkNetwork(
+                n_fourier=n_fourier, hidden_size=trunk_hidden,
+                n_basis=n_basis, prediction_steps=config.prediction_steps,
+            )
+        else:
+            # ── Multi-rate: one (u,y) encoder per distinct branch id, one trunk
+            # per group (its own K), plus a shared physics-grid trunk (W5b). ──
+            branch_ids = sorted(set(config.encoder_groups.values()))
+            self.branches = nn.ModuleDict({
+                b: make_temporal_encoder(enc_type, n_inputs, branch_hidden,
+                                         n_layers, n_basis, dropout)
+                for b in branch_ids
+            })
+            self.tbranches = nn.ModuleDict({
+                b: make_temporal_encoder(enc_type, n_dynamic, tbranch_hidden,
+                                         n_layers, n_basis, dropout)
+                for b in branch_ids
+            })
+            self.trunks = nn.ModuleDict({
+                h: FourierTrunkNetwork(
+                    n_fourier=n_fourier, hidden_size=trunk_hidden, n_basis=n_basis,
+                    prediction_steps=config.head_prediction_steps[h])
+                for h in self.HEAD_NAMES
+            })
+            self.trunk_phys = FourierTrunkNetwork(
+                n_fourier=n_fourier, hidden_size=trunk_hidden, n_basis=n_basis,
+                prediction_steps=config.physics_K,
+            )
 
         # Primary decoder heads (standard)
         self.head_T = DecoderHead(n_basis, decoder_hidden, n_T, dropout, name='G_T')
@@ -367,7 +440,13 @@ class FederatedDeepMMNet(nn.Module):
                 nn.init.zeros_(param)
 
     def get_encoder_params(self) -> List[nn.Parameter]:
-        """Get parameters from shared encoder components."""
+        """Get parameters from shared encoder components (both modes)."""
+        if self.multi_rate:
+            params: List[nn.Parameter] = []
+            for m in (self.branches, self.tbranches, self.trunks):
+                params += list(m.parameters())
+            params += list(self.trunk_phys.parameters())
+            return params
         return (
             list(self.branch.parameters()) +
             list(self.tbranch.parameters()) +
@@ -413,9 +492,10 @@ class FederatedDeepMMNet(nn.Module):
     def forward(
         self,
         u_hist: torch.Tensor,
-        y_hist: torch.Tensor,
+        y_hist: Optional[torch.Tensor] = None,
         K: Optional[int] = None,
         active_heads: Optional[List[str]] = None,
+        physics: bool = False,
     ) -> Dict[str, torch.Tensor]:
         """
         Forward pass.
@@ -430,7 +510,24 @@ class FederatedDeepMMNet(nn.Module):
             Dict with:
             - 'pred_T', 'pred_V', etc.: Individual head predictions
             - 'predictions': (batch, K, n_dynamic) assembled full predictions
+
+        Multi-rate dispatch: when ``u_hist`` is the ``{branch_id: (u, y)}`` dict
+        this delegates to :meth:`forward_multirate`. DistributedDataParallel
+        drives the model through ``__call__`` -> ``forward``, so the multi-rate
+        entry point has to be reachable that way; calling
+        ``model.module.forward_multirate()`` under DDP would run correctly but
+        silently skip the gradient all-reduce, leaving each rank with its own
+        divergent weights.
         """
+        if isinstance(u_hist, dict):
+            return self.forward_multirate(
+                u_hist, active_heads=active_heads, physics=physics)
+
+        if y_hist is None:
+            raise TypeError(
+                "forward() needs y_hist for the single-rate path; pass the "
+                "{branch_id: (u_hist_b, y_hist_b)} dict for multi-rate.")
+
         z = self.encode(u_hist, y_hist, K)
         B, K_actual, _ = z.shape
         result = {}
@@ -453,6 +550,71 @@ class FederatedDeepMMNet(nn.Module):
             result['predictions'] = predictions
 
         return result
+
+    def _encode_branches(
+        self, branch_inputs: Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+    ) -> Dict[str, torch.Tensor]:
+        """Per-branch fused code b⊙tb (B, n_basis), one entry per encoder branch."""
+        enc: Dict[str, torch.Tensor] = {}
+        for b, (u, y) in branch_inputs.items():
+            enc[b] = self.branches[b](u) * self.tbranches[b](y)
+        return enc
+
+    def forward_multirate(
+        self,
+        branch_inputs: Dict[str, Tuple[torch.Tensor, torch.Tensor]],
+        active_heads: Optional[List[str]] = None,
+        physics: bool = False,
+    ) -> Dict[str, torch.Tensor]:
+        """
+        Multi-rate forward.
+
+        Args:
+            branch_inputs: ``{branch_id: (u_hist_b, y_hist_b)}`` at each branch's
+                own (rate, history).
+            active_heads: subset of heads to compute (all if None).
+            physics: also emit co-located predictions on the shared physics grid
+                (``predictions_phys`` of shape ``(B, physics_K, n_dynamic)``) for
+                the Phase 6 physics loss (W5b).
+
+        Returns:
+            Per-group ``pred_T``..``pred_W`` on each group's own ``K`` grid; plus
+            ``predictions_phys`` when ``physics`` is set. (No single combined
+            ``predictions`` tensor — group horizons differ.)
+        """
+        if not self.multi_rate:
+            raise RuntimeError("forward_multirate requires config.multi_rate=True.")
+        enc = self._encode_branches(branch_inputs)
+        result: Dict[str, torch.Tensor] = {}
+        for hname in self.HEAD_NAMES:
+            if active_heads is not None and hname not in active_heads:
+                continue
+            b = self.config.encoder_groups[hname]
+            T = self.trunks[hname]()                       # (K_h, n_basis)
+            z = enc[b].unsqueeze(1) * T.unsqueeze(0)       # (B, K_h, n_basis)
+            result[self._pred_keys[hname]] = self._heads[hname](z)
+
+        if physics:
+            ref = next(iter(enc.values()))
+            B = ref.shape[0]
+            Tp = self.trunk_phys()                         # (K_phys, n_basis)
+            K_phys = Tp.shape[0]
+            pred_phys = torch.zeros(B, K_phys, self.n_dynamic, device=ref.device)
+            _persist = set(self.config.persistence_heads)
+            for hname in self.HEAD_NAMES:
+                # A persistence-locked head contributes zero delta on the
+                # physics grid too. Leaving its learned output here would make
+                # the physics residuals constrain a quantity the model does not
+                # actually emit (forward_multirate zeroes it below).
+                if hname in _persist:
+                    continue
+                b = self.config.encoder_groups[hname]
+                zc = enc[b].unsqueeze(1) * Tp.unsqueeze(0)
+                pred_phys[:, :, self._index_map[hname]] = self._heads[hname](zc)
+            result['predictions_phys'] = pred_phys
+
+        return zero_persistence_heads(
+            result, self._pred_keys, self.config.persistence_heads)
 
     @classmethod
     def from_config(

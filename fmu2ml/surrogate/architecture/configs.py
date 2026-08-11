@@ -138,6 +138,31 @@ def _get_system_num_cdus(system_name: str) -> int:
         return SYSTEM_DEFAULTS.get(system_name, {}).get('NUM_CDUS', 49)
 
 
+def zero_persistence_heads(out: Dict[str, Any], pred_keys: Dict[str, str],
+                           heads: List[str]) -> Dict[str, Any]:
+    """Force the excluded heads' predicted deltas to exactly zero, in place.
+
+    `heads` is `config.persistence_heads`; `pred_keys` maps a group name to its
+    key in `out` (each model knows its own layout). A zero delta reconstructs
+    through Eq. (delta_recon) to exactly the last observed state, i.e. exact
+    persistence -- which is the correct output for a channel the spectral
+    budget has declared unpredictable, and is reproducible across architectures
+    rather than depending on how a head happened to initialise.
+
+    Implemented as `t * 0.0` rather than `torch.zeros_like(t)` DELIBERATELY.
+    zeros_like detaches the head from the autograd graph, which makes its
+    parameters unused; phases 1-4 run DDP with `find_unused_parameters=False`
+    (see trainer._setup_distributed), so that would abort training under
+    multi-GPU. Multiplying keeps the head in the graph with an exactly-zero
+    gradient, costing one elementwise op per head per step.
+    """
+    for h in heads:
+        key = pred_keys.get(h)
+        if key is not None and key in out:
+            out[key] = out[key] * 0.0
+    return out
+
+
 @dataclass
 class SurrogateConfig:
     """
@@ -188,13 +213,102 @@ class SurrogateConfig:
     train_ratio: float = 0.7
     val_ratio: float = 0.15
     # test_ratio is implicitly 1 - train_ratio - val_ratio
-    
+
+    # Split strategy: "contiguous" (legacy temporal prefix split) or
+    # "chunk_shuffled" (regime-balanced chunk-shuffled split). With
+    # chunk_shuffled, chunk_size="auto" derives the size from a constraint
+    # solver + measured operational cycle (see data.dataset.suggest_chunk_size);
+    # an explicit int overrides but is still validated against the same checks.
+    split_strategy: str = "chunk_shuffled"
+    chunk_size: Any = "auto"
+    min_windows_per_chunk: int = 15   # statistical floor per chunk
+    min_chunks_per_split: int = 3     # regime-diversity floor for val/test
+    coverage_factor: float = 1.0      # chunk should span >= this many full cycles
+    split_seed: int = 42
+
+    # Explicit per-file hold-out (used by split_strategy="per_file" / the memmap
+    # store): chunk ids (the <id> in chunk_<id>/) reserved for val/test; every
+    # other chunk is train. None -> fall back to the seeded chunk shuffle.
+    val_chunk_ids: Optional[List[int]] = None
+    test_chunk_ids: Optional[List[int]] = None
+
+    # Memmap-store split mode:
+    #   "chunk"   -> whole-chunk hold-out (explicit val/test_chunk_ids, else a
+    #                seeded chunk shuffle). Val/test are *separate* chunks, so a
+    #                regime-heterogeneous chunk makes val look like a different
+    #                system and early-stopping fires prematurely.
+    #   "segment" -> carve chunks into contiguous train/val/test time-segments
+    #                (by train_ratio/val_ratio) with a guard gap so no window's
+    #                history/horizon crosses a segment boundary (no leakage).
+    #                * test_chunk_ids is None: every chunk feeds all three splits,
+    #                  so val/test match the train distribution. Best with few
+    #                  chunks where a whole-chunk val looks like a different system.
+    #                * test_chunk_ids set: those whole chunks are the held-out test
+    #                  set (true generalization check) and the remaining chunks are
+    #                  carved into train/val only. Recommended hybrid.
+    store_split_mode: str = "chunk"
+
     # Training configuration
     batch_size: int = 64
     num_workers: int = 4
     pin_memory: bool = True
     gradient_clip: float = 1.0
-    
+
+    # ── Per-head loss weighting ────────────────────────────────────────────────
+    # Lives on the BASE config (not just FederatedConfig) because every phase
+    # 1-6 trains through a per-head multi-rate loss and every one of them needs
+    # to be able to set these. Defaults are all 1.0, i.e. exactly the previous
+    # behaviour — nothing changes unless a run opts in.
+    #
+    # WHY THIS MATTERS. With uniform weights the raw Huber losses are wildly
+    # unbalanced: on `systematic-720`, G_Vs contributes ~52% and G_ps ~47% of
+    # the total, so the four heads that actually carry learnable signal
+    # (G_T, G_V, G_p, G_W) share ~1.2% of the gradient between them. G_Vs is a
+    # measured channel noise floor (its deltas are temporally white), so half
+    # the optimisation budget is spent on something no model can fit. Every
+    # architecture converges to the same loss in one epoch and then flatlines.
+    #
+    # Set a head's weight to 0.0 to drop it from the objective entirely; it is
+    # still predicted and still scored in the report, just not optimised.
+    head_loss_weights: Dict[str, float] = field(default_factory=lambda: {
+        'G_T': 1.0,
+        'G_V': 1.0,
+        'G_p': 1.0,
+        'G_Vs': 1.0,
+        'G_ps': 1.0,
+        'G_W': 1.0,
+    })
+
+    # When True the trainer divides each head's loss by that head's measured
+    # PERSISTENCE-BASELINE loss before applying `head_loss_weights`. Targets are
+    # consecutive deltas, so the persistence prediction is exactly zero delta
+    # and the baseline is loss(0, target) — measurable directly from the data
+    # with no model involved.
+    #
+    # The effect: the objective becomes "fraction of persistence error
+    # remaining", summed over heads. A 1% gain on G_T then counts the same as a
+    # 1% gain on G_ps, which is precisely what the reported skill score
+    # measures. Without this, the loss optimises raw MSE magnitude and is
+    # therefore dominated by whichever head happens to have the largest units.
+    head_loss_normalize: bool = False
+    head_loss_calib_batches: int = 50   # batches used to measure the baseline
+
+    # ── history perturbation (train/deploy mismatch) ───────────────────────────
+    # Training is teacher-forced: `y_hist` is always ground truth. Deployment is
+    # closed-loop, so `y_hist` is the model's own (imperfect) output, and the
+    # model has never seen a history it did not trust. Adding Gaussian noise to
+    # the normalised output history during training simulates that degraded
+    # input and is the cheap, self-contained half of scheduled sampling: it
+    # needs no rollout unroll, no resampling between rates, and no normalizer in
+    # the training loop.
+    #
+    # `history_noise_std` is in NORMALISED output units, so 0.01 is 1% of a
+    # typical output scale. 0.0 (default) reproduces previous behaviour exactly.
+    # Noise is applied to y_hist only, never to u_hist (exogenous inputs stay
+    # known -- see the rollout protocol) and never during validation.
+    history_noise_std: float = 0.0
+    history_noise_warmup_epochs: int = 0   # ramp 0 -> std over this many epochs
+
     # Column configuration
     time_col: str = "time"
     input_patterns: Dict[str, str] = field(default_factory=lambda: DEFAULT_INPUT_PATTERNS.copy())
@@ -205,6 +319,25 @@ class SurrogateConfig:
     doi: Optional[str] = None
     data_name: Optional[str] = None
     
+    @property
+    def persistence_heads(self) -> List[str]:
+        """Groups excluded from the objective, which must emit EXACT zero deltas.
+
+        A zero loss weight removes a head from the objective but does NOT make
+        its output harmless: the head still runs, receives no gradient, and
+        therefore keeps emitting whatever its random initialisation produces.
+        Those spurious increments accumulate through the cumsum reconstruction
+        of Eq. (delta_recon) into unbounded drift. Measured on the 2026-08-02
+        runs, phase 1's untrained `G_Vs` head reached R^2 = -1.46 teacher-forced
+        and -2274 under closed-loop rollout, against -0.18 / -0.98 for the
+        phases whose heads happened to initialise near zero.
+
+        Models must therefore force these heads to zero structurally, which
+        makes the prediction exactly persistence -- the honest output for a
+        channel declared unpredictable. See `zero_persistence_heads`.
+        """
+        return [h for h, w in (self.head_loss_weights or {}).items() if w == 0.0]
+
     def __post_init__(self):
         """Validate and auto-calculate dimensions."""
         # Auto-detect num_cdus from system if not provided
@@ -227,6 +360,16 @@ class SurrogateConfig:
         assert 0 < self.train_ratio < 1, "train_ratio must be in (0, 1)"
         assert 0 < self.val_ratio < 1, "val_ratio must be in (0, 1)"
         assert self.train_ratio + self.val_ratio < 1, "train_ratio + val_ratio must be < 1"
+        assert self.split_strategy in ("contiguous", "chunk_shuffled", "per_file"), \
+            "split_strategy must be 'contiguous', 'chunk_shuffled', or 'per_file'"
+        assert self.store_split_mode in ("chunk", "segment"), \
+            "store_split_mode must be 'chunk' or 'segment'"
+        assert self.min_windows_per_chunk >= 1, "min_windows_per_chunk must be >= 1"
+        assert self.min_chunks_per_split >= 1, "min_chunks_per_split must be >= 1"
+        assert self.coverage_factor > 0, "coverage_factor must be positive"
+        assert self.chunk_size == "auto" or (
+            isinstance(self.chunk_size, int) and self.chunk_size > 0
+        ), "chunk_size must be 'auto' or a positive int"
     
     def __getattr__(self, name: str) -> Any:
         """
@@ -330,7 +473,128 @@ class SurrogateConfig:
 
 
 @dataclass
-class LSTMConfig(SurrogateConfig):
+class MultiRateSpec:
+    """
+    Mixin: per-decoder-group multi-rate task specification.
+
+    Shared by ALL phase configs so every phase can train and run inference on
+    the multi-rate chunk store: per-group sampling rate / look-back / horizon
+    plus head -> encoder-branch assignment. With the defaults (uniform rates,
+    ``force_multi_rate=False``) the spec is inert and each phase keeps its
+    legacy single-rate behavior, datasets and forward path.
+
+    Must be mixed in BEFORE ``SurrogateConfig`` (``class C(MultiRateSpec,
+    SurrogateConfig)``) so the ``__post_init__`` chain reaches both.
+    """
+
+    # Head -> output-type names (canonical 6-group layout shared by all phases
+    # so cross-phase comparisons are on the identical task).
+    head_outputs: Dict[str, List[str]] = field(
+        default_factory=lambda: FEDERATED_HEAD_OUTPUTS.copy())
+
+    # Per-group sampling rate / look-back / prediction horizon. Empty {} are
+    # filled in __post_init__ from the scalar subsample_factor / history_steps /
+    # prediction_steps, so a uniform config reproduces the single-rate task.
+    head_subsample: Dict[str, int] = field(default_factory=dict)
+    head_history_steps: Dict[str, int] = field(default_factory=dict)
+    head_prediction_steps: Dict[str, int] = field(default_factory=dict)
+    # Head -> encoder-branch id. Heads sharing a branch share one encoder and so
+    # must share (rate, history). Empty {} -> all heads on one "shared" branch.
+    encoder_groups: Dict[str, str] = field(default_factory=dict)
+    # Temporal backbone for the branch encoders (multi-rate mode).
+    encoder_type: Literal["lstm", "attention"] = "lstm"
+    # Opt into the group-structured multi-rate path even with a uniform spec
+    # (e.g. per-group heads all at the same rate, trained from the chunk store).
+    force_multi_rate: bool = False
+
+    # ── Shared physics grid (Phase 6) ─────────────────────────────────────
+    # Physics constraints relate thermal+hydraulic+power at the same instant, so
+    # under multi-rate they are evaluated on one shared reference grid queried
+    # via the trunk. None -> use the finest group's (rate, K).
+    physics_rate: Optional[int] = None
+    physics_K: Optional[int] = None
+
+    def __post_init__(self):
+        # Continue the MRO chain (SurrogateConfig and beyond) before deriving
+        # the multi-rate maps from the scalar fields it validates.
+        sup = super()
+        if hasattr(sup, "__post_init__"):
+            sup.__post_init__()
+        self._init_multi_rate()
+
+    def _init_multi_rate(self) -> None:
+        """Fill per-group maps from scalars and validate cross-rate consistency."""
+        heads = list(self.head_outputs.keys())
+        for h in heads:
+            self.head_subsample.setdefault(h, self.subsample_factor)
+            self.head_history_steps.setdefault(h, self.history_steps)
+            self.head_prediction_steps.setdefault(h, self.prediction_steps)
+            self.encoder_groups.setdefault(h, "shared")
+            assert self.head_subsample[h] >= 1, f"head_subsample[{h}] must be >= 1"
+            assert self.head_history_steps[h] >= 1, f"head_history_steps[{h}] must be >= 1"
+            assert self.head_prediction_steps[h] >= 1, f"head_prediction_steps[{h}] must be >= 1"
+
+        # Rates must share a common base (smallest divides all) so window origins
+        # align across grids (the store and dataset rely on this).
+        rates = sorted({self.head_subsample[h] for h in heads})
+        base = rates[0]
+        bad = [r for r in rates if r % base != 0]
+        assert not bad, (
+            f"head_subsample rates must be integer multiples of the smallest "
+            f"({base}); offending: {bad}.")
+
+        # Heads on the same encoder branch must share (rate, history).
+        from collections import defaultdict
+        by_branch = defaultdict(set)
+        for h in heads:
+            by_branch[self.encoder_groups[h]].add(
+                (self.head_subsample[h], self.head_history_steps[h]))
+        for b, combos in by_branch.items():
+            assert len(combos) == 1, (
+                f"encoder branch {b!r} has heads with differing (rate, history) "
+                f"{sorted(combos)}; heads sharing a branch must share them.")
+
+        # Physics grid defaults to the finest group's (rate, K).
+        if self.physics_rate is None:
+            self.physics_rate = base
+        if self.physics_K is None:
+            fine = [h for h in heads if self.head_subsample[h] == base]
+            self.physics_K = max(self.head_prediction_steps[h] for h in fine)
+        assert self.physics_rate % base == 0, (
+            "physics_rate must be a multiple of the base rate.")
+
+    @property
+    def multi_rate(self) -> bool:
+        """True iff the per-group spec is non-uniform (or explicitly forced)."""
+        if self.force_multi_rate:
+            return True
+        heads = list(self.head_outputs.keys())
+        return (
+            len({self.head_subsample[h] for h in heads}) > 1
+            or len({self.head_history_steps[h] for h in heads}) > 1
+            or len({self.head_prediction_steps[h] for h in heads}) > 1
+        )
+
+    @property
+    def store_rates(self) -> List[int]:
+        """Distinct rates the memmap store must materialize (groups + physics)."""
+        heads = list(self.head_outputs.keys())
+        rates = {self.head_subsample[h] for h in heads}
+        if self.physics_rate is not None:
+            rates.add(self.physics_rate)
+        return sorted(rates)
+
+    @property
+    def all_dynamic_outputs(self) -> List[str]:
+        """Get all dynamic output variable names across all heads."""
+        outputs = []
+        for head_outputs in self.head_outputs.values():
+            outputs.extend(head_outputs)
+        return outputs
+
+
+@dataclass
+class LSTMConfig(MultiRateSpec, SurrogateConfig):
     """
     Configuration for Phase 1: Baseline LSTM model.
     
@@ -374,7 +638,7 @@ class LSTMConfig(SurrogateConfig):
 
 
 @dataclass
-class DeepONetConfig(SurrogateConfig):
+class DeepONetConfig(MultiRateSpec, SurrogateConfig):
     """
     Configuration for Phase 2: Basic DeepONet model.
     
@@ -507,7 +771,7 @@ class HybridDeepONetConfig(DeepONetConfig):
 
 
 @dataclass
-class DomainDeepONetConfig(SurrogateConfig):
+class DomainDeepONetConfig(MultiRateSpec, SurrogateConfig):
     """
     Configuration for Phase 4: Domain-specific DeepONet model.
     
@@ -588,7 +852,7 @@ class DomainDeepONetConfig(SurrogateConfig):
 
 
 @dataclass
-class FederatedConfig(SurrogateConfig):
+class FederatedConfig(MultiRateSpec, SurrogateConfig):
     """
     Configuration for Phase 5: Federated DeepMMNet model.
     
@@ -637,9 +901,8 @@ class FederatedConfig(SurrogateConfig):
         'G_W': [128, 64],
     })
     
-    # Head output groupings
-    head_outputs: Dict[str, List[str]] = field(default_factory=lambda: FEDERATED_HEAD_OUTPUTS.copy())
-    
+    # Head output groupings come from MultiRateSpec (head_outputs).
+
     # Head types (standard vs skip)
     head_types: Dict[str, str] = field(default_factory=lambda: HEAD_TYPES.copy())
     
@@ -656,30 +919,21 @@ class FederatedConfig(SurrogateConfig):
     loss_type: Literal['huber', 'mse', 'mae'] = 'huber'
     huber_delta: float = 0.5
     
-    # Loss weights per head
-    head_loss_weights: Dict[str, float] = field(default_factory=lambda: {
-        'G_T': 1.0,
-        'G_V': 1.0,
-        'G_p': 1.0,
-        'G_Vs': 1.0,
-        'G_ps': 1.0,
-        'G_W': 1.0,
-    })
-    
+    # `head_loss_weights` / `head_loss_normalize` are inherited from
+    # SurrogateConfig — they used to be declared here, which meant phases 1-4
+    # could not set them even though the trainer reads them on every path.
+
+    # Multi-rate spec (head_subsample / head_history_steps / head_prediction_
+    # steps / encoder_groups / encoder_type / physics_rate / physics_K) and the
+    # multi_rate / store_rates / all_dynamic_outputs properties come from
+    # MultiRateSpec.
+
     def __post_init__(self):
         super().__post_init__()
         assert self.u_branch_lstm_hidden > 0, "u_branch_lstm_hidden must be positive"
         assert self.y_branch_lstm_hidden > 0, "y_branch_lstm_hidden must be positive"
         assert self.basis_dim > 0, "basis_dim must be positive"
-    
-    @property
-    def all_dynamic_outputs(self) -> List[str]:
-        """Get all dynamic output variable names across all heads."""
-        outputs = []
-        for head_outputs in self.head_outputs.values():
-            outputs.extend(head_outputs)
-        return outputs
-    
+
     @property
     def standard_heads(self) -> List[str]:
         """Get list of standard (non-skip) head names."""

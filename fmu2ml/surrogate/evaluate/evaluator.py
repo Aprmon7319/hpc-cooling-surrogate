@@ -143,7 +143,19 @@ class PredictionCollector:
     
     def __init__(self, device: Optional[torch.device] = None):
         self.device = device or torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    
+        # MC-dropout routing: when True, inference keeps dropout layers active
+        # (see fmu2ml.surrogate.evaluate.uncertainty). Default False ⇒ plain eval().
+        self.mc_dropout = False
+        self.mc_dropout_p: Optional[float] = None
+
+    def _set_inference_mode(self, model: torch.nn.Module) -> None:
+        """Put the model in eval mode, or MC-dropout mode if enabled."""
+        if self.mc_dropout:
+            from .uncertainty import enable_mc_dropout
+            enable_mc_dropout(model)
+        else:
+            model.eval()
+
     def collect_phase1(
         self,
         model: torch.nn.Module,
@@ -156,11 +168,12 @@ class PredictionCollector:
         
         Returns predictions and targets in absolute space.
         """
-        model.eval()
+        self._set_inference_mode(model)
         all_preds, all_targets, all_last_out, all_future = [], [], [], []
-        
+
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 x = batch['x'].to(self.device, non_blocking=True)
                 pred = model(x)  # (B, K, n_outputs)
                 
@@ -199,7 +212,7 @@ class PredictionCollector:
         
         Handles separate temporal and algebraic pathways.
         """
-        model.eval()
+        self._set_inference_mode(model)
         temporal_cols = column_info['temporal_cols']
         algebraic_cols = column_info['algebraic_cols']
         output_cols = column_info['output_cols']
@@ -210,12 +223,16 @@ class PredictionCollector:
         all_alpha = []
         
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 x_temporal = batch['x_temporal'].to(self.device, non_blocking=True)
                 x_algebraic = batch['x_algebraic'].to(self.device, non_blocking=True)
 
-                # Phase 3 (HybridDeepONet) requires four extra batch fields
-                if 'last_temporal_normalized' in batch:
+                # Phase 3 (HybridDeepONet) requires four extra batch fields.
+                # HybridDataset always emits last_temporal_normalized for both phases,
+                # so dispatch on the model class instead of the batch key.
+                is_hybrid = 'hybrid' in model.__class__.__name__.lower()
+                if is_hybrid and 'last_temporal_normalized' in batch:
                     output = model(
                         x_temporal,
                         x_algebraic,
@@ -342,12 +359,13 @@ class PredictionCollector:
         
         Single domain model evaluation.
         """
-        model.eval()
+        self._set_inference_mode(model)
         all_preds, all_targets, all_last_out, all_future = [], [], [], []
         all_alpha = []
         
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 x = batch['x'].to(self.device, non_blocking=True)
                 
                 output = model(x)
@@ -405,11 +423,14 @@ class PredictionCollector:
         
         Handles multi-head outputs with dynamic columns.
         """
-        model.eval()
+        self._set_inference_mode(model)
+        if getattr(model, "multi_rate", False):
+            return self._collect_phase5_6_multirate(model, loader, normalizer, column_info)
         all_preds, all_targets, all_last_dyn, all_future_dyn = [], [], [], []
         
         with torch.no_grad():
-            for batch in tqdm(loader, desc="Collecting predictions", leave=False):
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
                 u_hist = batch['u_hist'].to(self.device, non_blocking=True)
                 y_hist = batch['y_hist'].to(self.device, non_blocking=True)
                 
@@ -442,7 +463,82 @@ class PredictionCollector:
             'target_normalized': target_norm,
             'last_dynamic': last_dyn,
         }
-    
+
+    # head -> (batch-key suffix, column_info index key, pred key)
+    _MR_HEAD_META = {
+        'G_T':  ('T',  'temp_indices',         'pred_T'),
+        'G_V':  ('V',  'flow_indices',         'pred_V'),
+        'G_p':  ('p',  'pressure_indices',     'pred_p'),
+        'G_Vs': ('Vs', 'flow_sec_indices',     'pred_Vs'),
+        'G_ps': ('ps', 'pressure_sec_indices', 'pred_ps'),
+        'G_W':  ('W',  'power_indices',         'pred_W'),
+    }
+
+    def _collect_phase5_6_multirate(
+        self,
+        model: torch.nn.Module,
+        loader: DataLoader,
+        normalizer: Any,
+        column_info: Dict,
+    ) -> Dict[str, Any]:
+        """
+        Collect predictions for the multi-rate federated model, **per group**.
+
+        Each decoder group lives on its own ``(rate, K)`` grid, so there is no
+        single combined ``(N, K, n_dynamic)`` tensor. Returns
+        ``{'multi_rate': True, 'per_group': {suffix: {pred_absolute, target_absolute,
+        pred_normalized, target_normalized, last, rate, cols}}}`` with absolute
+        values reconstructed using each group's own delta rate.
+        """
+        cfg = model.config
+        dynamic_cols = column_info['dynamic_cols']
+        active_heads = set(getattr(cfg, 'head_outputs', self._MR_HEAD_META))
+        groups = {}
+        for h, (suf, idx_key, pred_key) in self._MR_HEAD_META.items():
+            if h not in active_heads:
+                continue
+            ci = column_info[idx_key]
+            groups[h] = {
+                'suf': suf, 'pred_key': pred_key, 'col_idx': ci,
+                'cols': [dynamic_cols[i] for i in ci],
+                'rate': int(cfg.head_subsample[h]),
+                'preds': [], 'targets': [], 'lasts': [],
+            }
+        with torch.no_grad():
+            for batch in tqdm(loader, desc="Collecting predictions", leave=False,
+                              disable=self.mc_dropout):
+                branch_inputs = {
+                    b: (batch[f'u_hist__{b}'].to(self.device, non_blocking=True),
+                        batch[f'y_hist__{b}'].to(self.device, non_blocking=True))
+                    for b in model.branches
+                }
+                output = model.forward_multirate(branch_inputs)
+                for h, g in groups.items():
+                    g['preds'].append(output[g['pred_key']].cpu().numpy())
+                    g['targets'].append(batch[f'future_{g["suf"]}'].numpy())
+                    g['lasts'].append(batch[f'last_{g["suf"]}'].numpy())
+
+        per_group: Dict[str, Any] = {}
+        for h, g in groups.items():
+            pred_norm = np.concatenate(g['preds'])        # (N, K_g, n_g) consec deltas
+            future = np.concatenate(g['targets'])          # (N, K_g, n_g) absolute
+            last = np.concatenate(g['lasts'])              # (N, n_g) absolute
+            pred_abs = normalizer.inverse_delta(pred_norm, last, g['cols'], rate=g['rate'])
+            per_group[g['suf']] = {
+                'pred_absolute': pred_abs,
+                'target_absolute': future,
+                'pred_normalized': pred_norm,
+                'last': last,
+                'rate': g['rate'],
+                'cols': g['cols'],
+            }
+        return {'multi_rate': True, 'per_group': per_group}
+
+    # Public, phase-agnostic name: the collector works for ANY model exposing
+    # the multi-rate contract (forward_multirate / branches / config), not just
+    # the federated phases it was first written for.
+    collect_multirate = _collect_phase5_6_multirate
+
     def _inverse_temporal_delta(
         self,
         pred_norm: np.ndarray,
@@ -525,6 +621,12 @@ class MetricsComputer:
         Returns:
             DataFrame with per-output metrics
         """
+        # Multi-rate collections are phase-agnostic (per-group grids) — score
+        # them the same way regardless of which phase produced them.
+        if predictions_dict.get('multi_rate'):
+            return self._compute_federated_multirate(
+                predictions_dict, column_info, config)
+
         if phase in ["5", "6"]:
             return self._compute_federated(predictions_dict, column_info, config)
         elif phase == "4":
@@ -694,6 +796,9 @@ class MetricsComputer:
         config: Any,
     ) -> pd.DataFrame:
         """Compute metrics for Phase 5/6 (Federated)."""
+        if predictions_dict.get('multi_rate'):
+            return self._compute_federated_multirate(
+                predictions_dict, column_info, config)
         pred = predictions_dict['pred_absolute']
         target = predictions_dict['target_absolute']
         last_dyn = predictions_dict.get('last_dynamic', predictions_dict.get('last_output'))
@@ -734,9 +839,66 @@ class MetricsComputer:
             })
             
             results.append(metrics)
-        
+
         return pd.DataFrame(results)
-    
+
+    # head -> (suffix, group name) for multi-rate metric assembly
+    _MR_SUFFIX_GROUP = {
+        'T': 'G_T', 'V': 'G_V', 'p': 'G_p',
+        'Vs': 'G_Vs', 'ps': 'G_ps', 'W': 'G_W',
+    }
+
+    def _compute_federated_multirate(
+        self,
+        predictions_dict: Dict[str, Any],
+        column_info: Dict,
+        config: Any,
+    ) -> pd.DataFrame:
+        """Compute per-output metrics for the multi-rate federated model.
+
+        Each decoder group lives on its own ``(rate, K_g)`` grid (no single combined
+        tensor), so we iterate the ``per_group`` payload from
+        :meth:`_collect_phase5_6_multirate` and reuse the same per-output metric
+        routine on each group's arrays. The resulting DataFrame has the same columns
+        as the single-rate path, plus ``Rate`` (the group's sampling stride) so plots
+        and summaries can tell groups apart.
+        """
+        per_group = predictions_dict['per_group']
+        results = []
+        for suf, g in per_group.items():
+            group = self._MR_SUFFIX_GROUP.get(suf, 'Unknown')
+            pred = g['pred_absolute']          # (N, K_g, n_g)
+            target = g['target_absolute']      # (N, K_g, n_g)
+            pred_norm = g.get('pred_normalized')
+            last = g['last']                   # (N, n_g)
+            cols = g['cols']
+            rate = int(g.get('rate', 1))
+            K = pred.shape[1]
+            loop = 'secondary' if group in ('G_Vs', 'G_ps', 'G_W') else 'primary'
+            for i, col in enumerate(cols):
+                pn = pred_norm[:, :, i] if pred_norm is not None else None
+                metrics = self._compute_single_output_metrics(
+                    pred[:, :, i], target[:, :, i],
+                    pn, None,                  # multi-rate keeps no target_normalized
+                    last[:, i], K,
+                )
+                output_type = column_info.get('col_to_type', {}).get(col, 'Unknown')
+                cdu_id = column_info.get('col_to_cdu', {}).get(col, 'Unknown')
+                # T_sec_* live in G_T but belong to the secondary loop.
+                this_loop = loop
+                if output_type in ('T_sec_s_C', 'T_sec_r_C'):
+                    this_loop = 'secondary'
+                metrics.update({
+                    'Output': col,
+                    'CDU': cdu_id,
+                    'Output_Type': output_type,
+                    'Group': group,
+                    'Loop': this_loop,
+                    'Rate': rate,
+                })
+                results.append(metrics)
+        return pd.DataFrame(results)
+
     def _compute_single_output_metrics(
         self,
         pred: np.ndarray,
@@ -936,8 +1098,12 @@ class SurrogateEvaluator:
             predictions_dict, column_info, config, phase
         )
         
-        # Get sample count
-        n_samples = predictions_dict['pred_absolute'].shape[0]
+        # Get sample count (multi-rate has no single combined tensor; read any group)
+        if predictions_dict.get('multi_rate'):
+            _g = next(iter(predictions_dict['per_group'].values()))
+            n_samples = _g['pred_absolute'].shape[0]
+        else:
+            n_samples = predictions_dict['pred_absolute'].shape[0]
         
         # Compute summaries
         overall_summary = self._compute_overall_summary(metrics_df)
@@ -959,6 +1125,40 @@ class SurrogateEvaluator:
             model_name=model_name,
         )
     
+    def evaluate_mc_dropout(
+        self,
+        model: torch.nn.Module,
+        test_loader: DataLoader,
+        normalizer: Any,
+        column_info: Dict,
+        config: Any,
+        phase: Optional[str] = None,
+        n_passes: int = 50,
+        dropout_p: Optional[float] = None,
+        nominal_coverage: float = 0.95,
+        recalibrate: bool = True,
+        calibration_loader: Optional[DataLoader] = None,
+        base_seed: Optional[int] = 0,
+    ) -> "EvalResults":
+        """
+        Monte-Carlo dropout evaluation: run ``n_passes`` stochastic forward passes
+        and return predictive mean + per-output uncertainty with calibration
+        metrics. See :func:`fmu2ml.surrogate.evaluate.uncertainty.evaluate_mc_dropout`.
+
+        Returns a ``UQResults`` (a subclass of ``EvalResults``) whose
+        ``metrics_df`` carries the usual metrics computed on the MC mean plus
+        uncertainty columns (``Mean_Sigma``, ``PICP_95``, ``MPIW_95``, ``NLL`` …),
+        and whose ``predictions_dict`` includes ``pred_std``.
+        """
+        from .uncertainty import evaluate_mc_dropout as _mc
+        return _mc(
+            model, test_loader, normalizer, column_info, config,
+            phase=phase, n_passes=n_passes, dropout_p=dropout_p,
+            nominal_coverage=nominal_coverage, recalibrate=recalibrate,
+            calibration_loader=calibration_loader, base_seed=base_seed,
+            evaluator=self,
+        )
+
     def evaluate_multi_domain(
         self,
         domain_models: Dict[str, torch.nn.Module],
@@ -1280,6 +1480,11 @@ class SurrogateEvaluator:
         phase: str,
     ) -> Dict[str, np.ndarray]:
         """Dispatch to phase-specific collector."""
+        # Multi-rate models share one phase-agnostic collector (see
+        # PredictionCollector.collect_multirate).
+        if getattr(model, "multi_rate", False) and hasattr(model, "forward_multirate"):
+            return self.collector.collect_multirate(model, loader, normalizer, column_info)
+
         if phase in ["5", "6"]:
             return self.collector.collect_phase5_6(model, loader, normalizer, column_info)
         elif phase == "4":
@@ -1461,7 +1666,13 @@ def collect_predictions(
     """
     collector = PredictionCollector(device=device)
     model.eval()
-    
+
+    # Multi-rate models are phase-agnostic: every phase's multi-rate variant
+    # exposes the same forward_multirate / branches / config contract and is
+    # scored per group on its own (rate, K) grid.
+    if getattr(model, "multi_rate", False) and hasattr(model, "forward_multirate"):
+        return collector.collect_multirate(model, loader, normalizer, column_info)
+
     if phase in ["5", "6"]:
         return collector.collect_phase5_6(model, loader, normalizer, column_info)
     elif phase == "4":
@@ -1534,5 +1745,45 @@ def get_r2_distribution(
         count = int((metrics_df[r2_col] >= threshold).sum())
         percentage = count / n_total if n_total > 0 else 0.0
         distribution[label] = (count, percentage)
-    
+
+    return distribution
+
+
+def compute_multirate_metrics(collected: Dict[str, Any]) -> Dict[str, Dict[str, float]]:
+    """
+    Per-group metrics for a multi-rate collection (from ``collect_phase5_6`` when
+    ``model.multi_rate``). Each group is scored on its own ``(rate, K)`` grid in
+    absolute units (no single combined tensor exists).
+
+    Parameters
+    ----------
+    collected : dict
+        ``{'multi_rate': True, 'per_group': {suffix: {'pred_absolute',
+        'target_absolute', 'rate', ...}}}``.
+
+    Returns
+    -------
+    Dict[str, Dict[str, float]]
+        ``{suffix: {'r2', 'mae', 'rmse', 'rate', 'n', 'K'}}``.
+    """
+    if not collected.get('multi_rate'):
+        raise ValueError("compute_multirate_metrics expects a multi-rate collection.")
+    out: Dict[str, Dict[str, float]] = {}
+    for suf, g in collected['per_group'].items():
+        pred = np.asarray(g['pred_absolute'], dtype=np.float64)
+        targ = np.asarray(g['target_absolute'], dtype=np.float64)
+        p, t = pred.reshape(-1), targ.reshape(-1)
+        err = p - t
+        ss_res = float(np.sum(err ** 2))
+        ss_tot = float(np.sum((t - t.mean()) ** 2))
+        out[suf] = {
+            'r2': 1.0 - ss_res / ss_tot if ss_tot > 0 else float('nan'),
+            'mae': float(np.mean(np.abs(err))),
+            'rmse': float(np.sqrt(np.mean(err ** 2))),
+            'rate': int(g['rate']),
+            'K': int(pred.shape[1]),
+            'n': int(pred.shape[0]),
+        }
+    return out
+
     return distribution

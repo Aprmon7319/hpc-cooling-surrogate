@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 from .configs import DeepONetConfig
+from .multirate import MultiRateOperatorModel
 
 
 class FourierFeatures(nn.Module):
@@ -425,6 +426,23 @@ class BasicDeepONet(nn.Module):
         )
 
 
+class MultiRateDeepONet(MultiRateOperatorModel):
+    """Phase 2 on the multi-rate task: per-branch LSTM basis coefficients x
+    per-head Fourier trunk inner product — the raw DeepONet identity
+    (``head_mode='plain'``, no gates, no scale/bias decoration)."""
+
+    def __init__(self, config: DeepONetConfig, column_info: Dict[str, Any]):
+        super().__init__(
+            config, column_info, head_mode='plain',
+            encoder_hidden=config.branch_lstm_hidden,
+            encoder_layers=config.branch_lstm_layers,
+            n_basis=config.basis_dim,
+            trunk_hidden=config.trunk_hidden_sizes[0] if config.trunk_hidden_sizes else 64,
+            n_fourier=getattr(config, 'trunk_n_fourier', 8),
+            dropout=config.branch_lstm_dropout,
+        )
+
+
 def deeponet(
     config: DeepONetConfig,
     column_info: Optional[Dict[str, Any]] = None,
@@ -454,8 +472,14 @@ def deeponet(
     Returns
     -------
     BasicDeepONet
-        Instantiated model
+        Instantiated model (``MultiRateDeepONet`` when ``config.multi_rate``)
     """
+    # Multi-rate mode: group-structured model on the chunk-store task
+    if getattr(config, 'multi_rate', False):
+        if column_info is None:
+            raise ValueError("multi-rate deeponet requires column_info")
+        return MultiRateDeepONet(config, column_info)
+
     if column_info is not None:
         n_inputs = column_info.get('n_inputs', len(column_info.get('input_cols', [])))
         n_temporal = column_info.get('n_temporal', len(column_info.get('temporal_cols', [])))
@@ -498,5 +522,6 @@ __all__ = [
     'TemporalDeepONet',
     'AlgebraicPathway',
     'BasicDeepONet',
+    'MultiRateDeepONet',
     'deeponet',
 ]

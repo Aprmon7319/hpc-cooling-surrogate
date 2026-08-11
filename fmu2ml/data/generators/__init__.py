@@ -3,6 +3,7 @@ from .temperature_generator import TemperatureGenerator, generate_temperature_da
 from .scenario_generator import ScenarioGenerator, generate_scenario_lhs
 from .full_generator import generate_complete_fmu_dataset
 from .parallel_input_generator import generate_parallel_dataset
+from .systematic_chunk_generator import generate_systematic_chunks
 
 # New systematic generation modules
 from .scenario_definitions import (
@@ -35,7 +36,8 @@ __all__ = [
     'generate_scenario_lhs',
     'generate_complete_fmu_dataset',
     'generate_parallel_dataset',
-    
+    'generate_systematic_chunks',
+
     # New systematic generation
     'ScenarioType',
     'Phase',
