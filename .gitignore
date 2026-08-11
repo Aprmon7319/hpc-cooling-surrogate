@@ -64,4 +64,3 @@ htmlcov/
 .mypy_cache/
 .dmypy.json*.pt
 *.pt
-*.pt
